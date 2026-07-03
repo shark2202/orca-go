@@ -1,0 +1,34 @@
+{
+  "change": "virtual-desktop-computer-use",
+  "phase": "design",
+  "workflow": "full",
+  "mode": "default",
+  "generated_at": "2026-07-03",
+  "generated_by": "manual-mode (comet-handoff.sh unavailable)",
+  "base_ref": "b866093e5ec974b575f40f14bcad6ceb64b6cef8",
+  "context_hash": "f4cdb0b060df4279199cd2719800c99978bfd123fb504271430aee0298dc9652",
+  "sources": {
+    "proposal": {
+      "path": "openspec/changes/virtual-desktop-computer-use/proposal.md",
+      "lines": "1-41",
+      "sha256": "1e831e822252729b93ede6d3513047b65efa01cd0f6a837b7ffb6c1b0caafa29"
+    },
+    "design": {
+      "path": "openspec/changes/virtual-desktop-computer-use/design.md",
+      "lines": "1-175",
+      "sha256": "29baebd61ec71257d22aa87f0ce72912b11cac2dd58f4f10fcadb07fd6e549bb"
+    },
+    "tasks": {
+      "path": "openspec/changes/virtual-desktop-computer-use/tasks.md",
+      "lines": "1-89",
+      "sha256": "26a6346fc3a48d76d32c48ffc0b66afed098b6d90de559de6386ef7497098950"
+    }
+  },
+  "capabilities": [
+    "virtual-desktop-lifecycle",
+    "desktop-computer-use",
+    "desktop-screencast"
+  ],
+  "specs_dir_empty": true,
+  "spec_patch_pending": false
+}
