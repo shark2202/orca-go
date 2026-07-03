@@ -1,0 +1,22 @@
+# Compiled binaries
+go-orca
+go-orca-cef
+dist/
+*.exe
+
+# CEF runtime artifacts
+*.dylib
+*.so
+*.dll
+Frameworks/
+DawnCache/
+GPUCache/
+*.app/
+
+# OS files
+.DS_Store
+
+# IDE / agent local config
+.claude/
+.idea/
+.vscode/
