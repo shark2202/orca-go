@@ -163,6 +163,30 @@ struct TerminalSession {
     title: String,
     // PTY 字段由 portable-pty 管理
 }
+
+// ── 会话持久化 (daemon 重启恢复) ──
+// 持久化在 $ORCA_HOME/sessions.json
+struct SessionState {
+    terminals: Vec<TerminalRef>,   // 活跃终端 (id + project + cwd + title)
+    browsers: Vec<BrowserRef>,     // 活跃浏览器 (project + url + headless)
+    desktops: Vec<DesktopRef>,     // 活跃桌面 (id + project + type + status)
+}
+
+struct TerminalRef { id: String, project: String, cwd: String, title: String }
+struct BrowserRef  { project: String, url: String, headless: bool }
+struct DesktopRef  { id: String, project: String, r#type: String, status: String }
+
+// ── 操作历史 (computer-use 动作链 + 测试结果) ──
+// 持久化在 $ORCA_HOME/history/<desktop_id>/<timestamp>.jsonl
+struct ActionRecord {
+    timestamp: chrono::DateTime<chrono::Utc>,
+    action: String,          // "click" / "set-value" / "get-app-state" ...
+    app: String,
+    element_index: Option<u32>,
+    params: serde_json::Value,
+    result: serde_json::Value,   // 动作返回的 app-state 快照摘要
+    screenshot_path: Option<String>,  // 截图文件路径 (不内联 base64)
+}
 ```
 
 ## 主区域设计
@@ -406,6 +430,9 @@ orca computer perform-secondary-action --desktop <id> --app <app> --element-inde
 orca computer paste-text --desktop <id> --app <app> --text <text> [--json]
 orca computer capabilities --json
 orca computer permissions --json
+# ── computer-use 断言（对齐 browser is） ──
+orca computer is --desktop <id> --app <app> --element-index <n> --what visible|enabled|focused|checked [--json]
+orca computer get --desktop <id> --app <app> --element-index <n> --what name|value|text|rect [--json]
 
 # ── 虚拟桌面会话管理 ──
 orca desktop create --project <name> [--json]
@@ -468,12 +495,48 @@ $ORCA_HOME/ (或 ~/.orca/)
 ├── desktops/                  # 虚拟桌面会话元数据
 │   ├── desk_001.json          # 桌面配置 (RDP/VNC 连接参数)
 │   └── desk_002.json
+├── sessions.json              # 运行时会话状态 (daemon 重启恢复)
+├── history/                   # computer-use 操作历史 + 测试结果
+│   └── desk_001/
+│       ├── 20260708_103000.jsonl  # 按时间戳分文件，每行一个 ActionRecord
+│       └── 20260708_103500.jsonl
+├── screenshots/               # 操作历史截图 (不内联 base64 到 history)
+│   └── desk_001/
+│       └── 20260708_103000_001.png
 ├── terminals/                 # 终端历史缓冲区持久化（待做）
 └── agents/                    # computer-use agent 二进制 (按 OS)
     ├── agent_windows.exe      # Windows IUIAutomation agent
     ├── agent_linux            # Linux AT-SPI agent
     └── agent_darwin           # macOS AX agent
 ```
+
+## 持久化与恢复
+
+### 会话状态持久化（sessions.json）
+
+daemon 运行时维护 `SessionState`（活跃终端 + 浏览器 + 桌面列表），每次状态变更追加写 `sessions.json`。daemon 启动时读取该文件恢复会话：
+
+- **终端**：重建 PTY（cwd + title 恢复，滚动缓冲区丢失——Phase 2 从 `terminals/` 恢复）
+- **浏览器**：重新 launch Chrome + 恢复 tab 列表（URL 恢复，页面状态丢失）
+- **桌面**：重新连接 RDP 会话（若会话仍存活）或标记为 `disconnected`
+
+### 操作历史（history/）
+
+每个 `computer` 动作自动记录一条 `ActionRecord` 到 `history/<desktop_id>/<timestamp>.jsonl`，截图存到 `screenshots/<desktop_id>/` 独立文件（不内联 base64 到 JSONL，避免文件膨胀）。
+
+用途：
+- **测试回放**：按时间线重放动作链，复现 GUI 自动化测试场景
+- **调试**：失败动作的 app-state 快照 + 截图用于事后分析
+- **审计**：记录 AI 在桌面内执行了哪些操作
+
+### 闭环对齐
+
+| 闭环 | 终端 | 浏览器 | computer-use |
+|---|---|---|---|
+| 生命周期 | create→send→stop ✅ | launch→goto→click→kill ✅ | desktop.create→computer.*→desktop.kill ✅ |
+| 断言 | ❌（终端无断言） | `is`/`get`/`check` ✅ | `computer is`/`get` ✅ |
+| 持久化 | sessions.json ✅ | user-data-dir + sessions.json ✅ | desk_*.json + sessions.json ✅ |
+| 历史 | ❌（待做） | ❌（CDP 无历史） | history/*.jsonl + screenshots/ ✅ |
 
 ## 终端模拟器能力
 
