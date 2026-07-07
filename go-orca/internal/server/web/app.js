@@ -93,7 +93,7 @@ async function loadProjectChildren(name) {
     el.appendChild(childItem('terminal', t.id, name, t.id));
   });
   // Browser tabs
-  const br = await rpc('browser.tab.list', {project: name});
+  const br = await rpc('tab.list', {project: name});
   if (!br.error && br.result) {
     br.result.forEach(t => {
       el.appendChild(childItem('browser', t.id, name, truncate(t.url || 'blank', 20)));
@@ -243,7 +243,7 @@ function toggleTerminalReadOnly(sessionId) {
 async function createBrowserTab(project) {
   const headless = projectData[project]?.headless || false;
   await rpc('browser.launch', {project, headless});
-  const r = await rpc('browser.tab.create', {project, url: 'about:blank'});
+  const r = await rpc('tab.create', {project, url: 'about:blank'});
   if (r.result?.tab) {
     const tabId = r.result.tab;
     browserTabs[tabId] = {project, url: 'about:blank', readOnly: false, screencasting: false};
@@ -284,7 +284,7 @@ async function navigateBrowser() {
   if (activeTab?.type !== 'browser') return;
   const url = document.getElementById('url-input').value;
   if (!url) return;
-  await rpc('browser.nav', {project: activeTab.project, tab: activeTab.id, url});
+  await rpc('goto', {project: activeTab.project, page: activeTab.id, url});
   browserTabs[activeTab.id].url = url;
   updateTabLabel('browser', activeTab.id, '🌐 ' + truncate(url, 30));
   renderTabBar();
@@ -336,11 +336,11 @@ function toggleReadOnly(type, id) {
 async function closeTab(type, id, project) {
   if (type === 'terminal') {
     sendWS('unsubscribe', {session: id});
-    await rpc('terminal.kill', {session: id});
+    await rpc('terminal.stop', {terminal: id});
     delete terms[id];
   } else {
     sendWS('screencast.stop', {project, tab: id});
-    await rpc('browser.tab.close', {project, tab: id});
+    await rpc('tab.close', {project, page: id});
     delete browserTabs[id];
   }
   // Remove from openTabs

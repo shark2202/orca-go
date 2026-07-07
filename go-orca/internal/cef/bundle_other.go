@@ -20,7 +20,7 @@ var libcefName = map[string]string{
 // requiredResources are files CEF needs at runtime (not the library itself).
 // If missing, CEF will crash or fail to render.
 var requiredResources = []string{
-	"icudtl.dat",             // ICU Unicode data
+	"icudtl.dat",              // ICU Unicode data
 	"v8_context_snapshot.bin", // V8 engine snapshot
 }
 
@@ -94,8 +94,9 @@ func EnsureBundle() error {
 // BundlePaths returns CEF Paths resolved from the CEF install directory.
 //
 // On Linux/Windows, the CEF distribution has two layouts:
-//   standard: Release/{libcef.so, Resources/{icudtl.dat, *.pak, locales/}}
-//   flat:     {libcef.so, icudtl.dat, *.pak, locales/}  (all in one dir)
+//
+//	standard: Release/{libcef.so, Resources/{icudtl.dat, *.pak, locales/}}
+//	flat:     {libcef.so, icudtl.dat, *.pak, locales/}  (all in one dir)
 //
 // This function handles both by checking for a Resources/ subdirectory.
 func BundlePaths() Paths {
@@ -106,39 +107,60 @@ func BundlePaths() Paths {
 	resDir := findResourcesDir(dir)
 	exe, _ := os.Executable()
 	return Paths{
-		FrameworkDir:   dir,        // dir containing libcef.so/dll
-		ResourcesDir:   resDir,     // icudtl.dat, *.pak
+		FrameworkDir:   dir,    // dir containing libcef.so/dll
+		ResourcesDir:   resDir, // icudtl.dat, *.pak
 		LocalesDir:     filepath.Join(resDir, "locales"),
-		SubprocessPath: exe,        // CEF spawns helper subprocesses from same binary
+		SubprocessPath: exe, // CEF spawns helper subprocesses from same binary
 	}
 }
 
 // findCEFDir searches: CEF_DIR env → $GO_ORCA_HOME/cef/ → next to binary.
-// The directory must contain the platform's libcef library file.
+// Handles two CEF distribution layouts:
+//
+//	flat:     {libcef.so/dll, icudtl.dat, *.pak, locales/}  (all in one dir)
+//	standard: Release/{libcef.so/dll} + Resources/{icudtl.dat, *.pak, locales/}
+//	          (headers at include/, Release/ and Resources/ are siblings)
+//
+// Returns the directory containing libcef (flat dir or Release/ subdir).
 func findCEFDir() string {
 	libName := libcefName[runtime.GOOS]
 	if libName == "" {
 		return ""
 	}
 
-	// 1. CEF_DIR environment variable (explicit user override)
-	if d := os.Getenv("CEF_DIR"); d != "" {
+	// checkDir returns the dir if libcef is directly there, else the
+	// Release/ subdir if libcef is there (standard layout), else "".
+	checkDir := func(d string) string {
+		if d == "" {
+			return ""
+		}
 		if fileExists(filepath.Join(d, libName)) {
 			return d
+		}
+		rel := filepath.Join(d, "Release")
+		if fileExists(filepath.Join(rel, libName)) {
+			return rel
+		}
+		return ""
+	}
+
+	// 1. CEF_DIR environment variable (explicit user override)
+	if d := os.Getenv("CEF_DIR"); d != "" {
+		if found := checkDir(d); found != "" {
+			return found
 		}
 	}
 
 	// 2. $GO_ORCA_HOME/cef/ (centralized install)
 	home := filepath.Join(paths.Home(), "cef")
-	if fileExists(filepath.Join(home, libName)) {
-		return home
+	if found := checkDir(home); found != "" {
+		return found
 	}
 
 	// 3. Next to the binary (common deployment: binary + CEF files in same dir)
 	if exe, err := os.Executable(); err == nil {
-		exeDir := filepath.Dir(exe)
-		if fileExists(filepath.Join(exeDir, libName)) {
-			return exeDir
+		if found := checkDir(filepath.Dir(exe)); found != "" {
+			return found
 		}
 	}
 
@@ -146,14 +168,24 @@ func findCEFDir() string {
 }
 
 // findResourcesDir resolves the resources directory within a CEF install.
-// Checks for Resources/ subdirectory (standard CEF distribution layout),
-// falls back to the CEF dir itself (flat layout).
+// Handles three layouts:
+//
+//	flat:      resources alongside libcef in the same dir
+//	standard:  Resources/ is a sibling of Release/ (go up one level)
+//	nested:    Resources/ is a subdirectory of the CEF dir
 func findResourcesDir(cefDir string) string {
+	// nested: Resources/ subdir of cefDir
 	resSub := filepath.Join(cefDir, "Resources")
 	if fileExists(filepath.Join(resSub, "icudtl.dat")) {
 		return resSub
 	}
-	return cefDir // flat layout: resources alongside libcef
+	// standard: cefDir is Release/, Resources/ is a sibling
+	sibling := filepath.Join(filepath.Dir(cefDir), "Resources")
+	if fileExists(filepath.Join(sibling, "icudtl.dat")) {
+		return sibling
+	}
+	// flat: resources alongside libcef
+	return cefDir
 }
 
 func fileExists(path string) bool {

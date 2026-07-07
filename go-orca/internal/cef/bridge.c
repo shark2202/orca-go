@@ -9,6 +9,86 @@
 #include "include/capi/cef_client_capi.h"
 #include "include/capi/cef_browser_capi.h"
 #include "include/capi/cef_life_span_handler_capi.h"
+#include "include/cef_api_hash.h"
+
+// --- Windows: dynamic loading of libcef.dll ---
+// zig cc (clang/LLD) cannot link MSVC's libcef.lib, and CEF ships no
+// MinGW-compatible import library. Instead we LoadLibrary at runtime and
+// route every cef_* call through function pointers. cef_bridge_load() must
+// be called once before any other cef_bridge_* function. On Linux/macOS the
+// library is linked statically at build time (#cgo LDFLAGS: -lcef), so
+// cef_bridge_load is a no-op and the macros below are not defined.
+#ifdef _WIN32
+#include <windows.h>
+
+typedef int  (*fn_execute_process)(const cef_main_args_t*, cef_app_t*, void*);
+typedef int  (*fn_initialize)(const cef_main_args_t*, const struct _cef_settings_t*, cef_app_t*, void*);
+typedef int  (*fn_create_browser)(const cef_window_info_t*, struct _cef_client_t*, const cef_string_t*, const struct _cef_browser_settings_t*, struct _cef_dictionary_value_t*, struct _cef_request_context_t*);
+typedef void (*fn_run_message_loop)(void);
+typedef void (*fn_quit_message_loop)(void);
+typedef void (*fn_do_message_loop_work)(void);
+typedef void (*fn_shutdown)(void);
+typedef int  (*fn_string_from_utf8)(const char*, size_t, cef_string_t*);
+typedef void (*fn_string_clear)(cef_string_t*);
+typedef const char* (*fn_api_hash)(int version, int entry);
+
+static fn_execute_process      p_cef_execute_process;
+static fn_initialize           p_cef_initialize;
+static fn_create_browser       p_cef_browser_host_create_browser;
+static fn_run_message_loop     p_cef_run_message_loop;
+static fn_quit_message_loop    p_cef_quit_message_loop;
+static fn_do_message_loop_work p_cef_do_message_loop_work;
+static fn_shutdown             p_cef_shutdown;
+static fn_string_from_utf8     p_cef_string_from_utf8;
+static fn_string_clear         p_cef_string_clear;
+static fn_api_hash             p_cef_api_hash;
+
+// cef_bridge_load resolves all CEF symbols from libcef.dll. Call once before
+// any other cef_bridge_* function. Returns 1 on success, 0 on failure.
+int cef_bridge_load(const char* path) {
+    HMODULE h = LoadLibraryA(path);
+    if (!h) return 0;
+    p_cef_execute_process = (fn_execute_process)GetProcAddress(h, "cef_execute_process");
+    p_cef_initialize = (fn_initialize)GetProcAddress(h, "cef_initialize");
+    p_cef_browser_host_create_browser = (fn_create_browser)GetProcAddress(h, "cef_browser_host_create_browser");
+    p_cef_run_message_loop = (fn_run_message_loop)GetProcAddress(h, "cef_run_message_loop");
+    p_cef_quit_message_loop = (fn_quit_message_loop)GetProcAddress(h, "cef_quit_message_loop");
+    p_cef_do_message_loop_work = (fn_do_message_loop_work)GetProcAddress(h, "cef_do_message_loop_work");
+    p_cef_shutdown = (fn_shutdown)GetProcAddress(h, "cef_shutdown");
+    p_cef_string_from_utf8 = (fn_string_from_utf8)GetProcAddress(h, "cef_string_utf8_to_utf16");
+    p_cef_string_clear = (fn_string_clear)GetProcAddress(h, "cef_string_utf16_clear");
+    p_cef_api_hash = (fn_api_hash)GetProcAddress(h, "cef_api_hash");
+    if (!p_cef_api_hash) return 0;
+    // Configure the API version before any CEF call. Without this, CEF's
+    // CToCpp wrappers reject our structs with "invalid version -1" because
+    // cef_api_version() returns -1 until cef_api_hash() is called once.
+    p_cef_api_hash(CEF_API_VERSION, 0);
+    return (p_cef_execute_process && p_cef_initialize && p_cef_browser_host_create_browser
+            && p_cef_run_message_loop && p_cef_quit_message_loop && p_cef_do_message_loop_work
+            && p_cef_shutdown && p_cef_string_from_utf8 && p_cef_string_clear);
+}
+
+// Route every cef_* call below through the loaded pointers. The header
+// declarations are already processed, so this only affects subsequent calls.
+// cef_string_from_utf8 / cef_string_clear are themselves header macros (UTF16
+// mode → cef_string_utf8_to_utf16 / cef_string_utf16_clear), so we redirect
+// the underlying names the macros expand to. String literals like
+// "cef_execute_process" in GetProcAddress above are NOT expanded by these
+// macros (C preprocessor never expands inside string literals).
+#define cef_execute_process             p_cef_execute_process
+#define cef_initialize                  p_cef_initialize
+#define cef_browser_host_create_browser p_cef_browser_host_create_browser
+#define cef_run_message_loop            p_cef_run_message_loop
+#define cef_quit_message_loop           p_cef_quit_message_loop
+#define cef_do_message_loop_work        p_cef_do_message_loop_work
+#define cef_shutdown                    p_cef_shutdown
+#define cef_string_utf8_to_utf16        p_cef_string_from_utf8
+#define cef_string_utf16_clear          p_cef_string_clear
+#else
+// Non-Windows: CEF is linked statically at build time (#cgo LDFLAGS: -lcef),
+// so loading is a no-op that always succeeds.
+int cef_bridge_load(const char* path) { (void)path; return 1; }
+#endif /* _WIN32 */
 
 // --- fake refcounting (4 functions, all no-op) ---
 
@@ -68,7 +148,13 @@ static cef_life_span_handler_t* CEF_CALLBACK get_life_span_handler(cef_client_t*
 // --- bridge API ---
 
 int cef_bridge_execute_process(int argc, char** argv) {
+#ifdef _WIN32
+    // Windows cef_main_args_t is { HINSTANCE instance; } — no argc/argv.
+    (void)argc; (void)argv;
+    cef_main_args_t args = { .instance = GetModuleHandle(NULL) };
+#else
     cef_main_args_t args = { .argc = argc, .argv = argv };
+#endif
     INIT_BASE(g_app);
     return cef_execute_process(&args, &g_app, NULL);
 }
@@ -78,7 +164,12 @@ int cef_bridge_initialize(int argc, char** argv,
                           const char* resources_dir,
                           const char* locales_dir,
                           const char* subprocess_path) {
+#ifdef _WIN32
+    (void)argc; (void)argv;
+    cef_main_args_t args = { .instance = GetModuleHandle(NULL) };
+#else
     cef_main_args_t args = { .argc = argc, .argv = argv };
+#endif
     INIT_BASE(g_app);
     INIT_BASE(g_client);
     INIT_BASE(g_life_span_handler);
@@ -116,6 +207,14 @@ int cef_bridge_initialize(int argc, char** argv,
 int cef_bridge_create_browser(const char* url, int width, int height) {
     cef_window_info_t window_info;
     memset(&window_info, 0, sizeof(window_info));
+#ifdef _WIN32
+    // Windows requires .size and .style (cefcapi pattern). Without WS_VISIBLE
+    // the browser host creates no top-level window.
+    window_info.size = sizeof(window_info);
+    window_info.style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VISIBLE;
+    window_info.bounds.x = CW_USEDEFAULT;
+    window_info.bounds.y = CW_USEDEFAULT;
+#endif
     window_info.bounds.width  = width;
     window_info.bounds.height = height;
 

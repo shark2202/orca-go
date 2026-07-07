@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"runtime"
 	"sync"
 	"time"
 
@@ -77,11 +78,13 @@ type termCreateParams struct {
 	Cwd     string `json:"cwd"`
 }
 type termSendParams struct {
-	Session string `json:"session"`
-	Data    string `json:"data"`
+	Terminal  string `json:"terminal"`
+	Text      string `json:"text"`
+	Enter     bool   `json:"enter,omitempty"`
+	Interrupt bool   `json:"interrupt,omitempty"`
 }
 type termIDParams struct {
-	Session string `json:"session"`
+	Terminal string `json:"terminal"`
 }
 type termResizeParams struct {
 	Session string `json:"session"`
@@ -92,30 +95,65 @@ type brwProjectParams struct {
 	Project  string `json:"project"`
 	Headless bool   `json:"headless,omitempty"`
 }
-type brwTabIDParams struct {
+type brwPageParams struct {
 	Project string `json:"project"`
-	Tab     string `json:"tab"`
+	Page    string `json:"page"`
 }
-type brwNavParams struct {
+type brwGotoParams struct {
 	Project string `json:"project"`
-	Tab     string `json:"tab"`
+	Page    string `json:"page"`
 	URL     string `json:"url"`
 }
-type brwClickParams struct {
-	Project  string `json:"project"`
-	Tab      string `json:"tab"`
-	Selector string `json:"selector"`
+type brwElementParams struct {
+	Project string `json:"project"`
+	Page    string `json:"page"`
+	Element string `json:"element"`
 }
 type brwTypeParams struct {
-	Project  string `json:"project"`
-	Tab      string `json:"tab"`
-	Selector string `json:"selector"`
-	Text     string `json:"text"`
+	Project string `json:"project"`
+	Page    string `json:"page"`
+	Input   string `json:"input"`
 }
 type brwEvalParams struct {
+	Project    string `json:"project"`
+	Page       string `json:"page"`
+	Expression string `json:"expression"`
+}
+type brwFillParams struct {
 	Project string `json:"project"`
-	Tab     string `json:"tab"`
-	Expr    string `json:"expr"`
+	Page    string `json:"page"`
+	Element string `json:"element"`
+	Value   string `json:"value"`
+}
+type brwKeypressParams struct {
+	Project string `json:"project"`
+	Page    string `json:"page"`
+	Key     string `json:"key"`
+}
+type brwScrollParams struct {
+	Project   string `json:"project"`
+	Page      string `json:"page"`
+	Direction string `json:"direction"`
+	Amount    int    `json:"amount,omitempty"`
+}
+type brwWaitParams struct {
+	Project   string `json:"project"`
+	Page      string `json:"page"`
+	TimeoutMs int    `json:"timeoutMs,omitempty"`
+}
+type brwSwitchParams struct {
+	Project string `json:"project"`
+	Page    string `json:"page"`
+	Index   int    `json:"index,omitempty"`
+}
+type termWaitParams struct {
+	Terminal  string `json:"terminal"`
+	For       string `json:"for"`
+	TimeoutMs int    `json:"timeoutMs,omitempty"`
+}
+type termRenameParams struct {
+	Terminal string `json:"terminal"`
+	Title    string `json:"title"`
 }
 type brwTabCreateParams struct {
 	Project string `json:"project"`
@@ -182,21 +220,32 @@ func (s *Server) registerHandlers() {
 	s.rpcSrv.Handle("terminal.send", func(p any) (any, error) {
 		var pm termSendParams
 		reparam(p, &pm)
-		return map[string]bool{"ok": true}, s.termMgr.Send(pm.Session, pm.Data)
+		data := pm.Text
+		if pm.Interrupt {
+			data = "\x03" + data
+		}
+		if pm.Enter {
+			if runtime.GOOS == "windows" {
+				data += "\r"
+			} else {
+				data += "\n"
+			}
+		}
+		return map[string]bool{"ok": true}, s.termMgr.Send(pm.Terminal, data)
 	})
-	s.rpcSrv.Handle("terminal.output", func(p any) (any, error) {
+	s.rpcSrv.Handle("terminal.read", func(p any) (any, error) {
 		var pm termIDParams
 		reparam(p, &pm)
-		out, err := s.termMgr.Output(pm.Session)
+		out, err := s.termMgr.Output(pm.Terminal)
 		return map[string]string{"data": string(out)}, err
 	})
 	s.rpcSrv.Handle("terminal.list", func(_ any) (any, error) {
 		return s.termMgr.List(), nil
 	})
-	s.rpcSrv.Handle("terminal.kill", func(p any) (any, error) {
+	s.rpcSrv.Handle("terminal.stop", func(p any) (any, error) {
 		var pm termIDParams
 		reparam(p, &pm)
-		return map[string]bool{"ok": true}, s.termMgr.Kill(pm.Session)
+		return map[string]bool{"ok": true}, s.termMgr.Kill(pm.Terminal)
 	})
 	s.rpcSrv.Handle("terminal.resize", func(p any) (any, error) {
 		var pm termResizeParams
@@ -204,58 +253,167 @@ func (s *Server) registerHandlers() {
 		return map[string]bool{"ok": true}, s.termMgr.Resize(pm.Session, pm.Rows, pm.Cols)
 	})
 
-	// --- Browser (project-isolated, multi-tab) ---
+	// --- Browser lifecycle (project-isolated) ---
 	s.rpcSrv.Handle("browser.launch", func(p any) (any, error) {
 		var pm brwProjectParams
 		reparam(p, &pm)
 		_, err := s.brwMgr.Launch(pm.Project, pm.Headless)
 		return map[string]bool{"ok": true}, err
 	})
-	s.rpcSrv.Handle("browser.tab.create", func(p any) (any, error) {
+	s.rpcSrv.Handle("browser.list", func(_ any) (any, error) {
+		return s.brwMgr.List(), nil
+	})
+	s.rpcSrv.Handle("browser.kill", func(p any) (any, error) {
+		var pm brwProjectParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.Kill(pm.Project)
+	})
+
+	// --- Tab management (flattened top-level) ---
+	s.rpcSrv.Handle("tab.create", func(p any) (any, error) {
 		var pm brwTabCreateParams
 		reparam(p, &pm)
 		tabID, err := s.brwMgr.CreateTab(pm.Project, pm.URL)
 		return map[string]string{"tab": tabID}, err
 	})
-	s.rpcSrv.Handle("browser.tab.list", func(p any) (any, error) {
+	s.rpcSrv.Handle("tab.list", func(p any) (any, error) {
 		var pm brwProjectParams
 		reparam(p, &pm)
 		return s.brwMgr.ListTabs(pm.Project)
 	})
-	s.rpcSrv.Handle("browser.tab.close", func(p any) (any, error) {
-		var pm brwTabIDParams
+	s.rpcSrv.Handle("tab.close", func(p any) (any, error) {
+		var pm brwPageParams
 		reparam(p, &pm)
-		return map[string]bool{"ok": true}, s.brwMgr.CloseTab(pm.Project, pm.Tab)
+		return map[string]bool{"ok": true}, s.brwMgr.CloseTab(pm.Project, pm.Page)
 	})
-	s.rpcSrv.Handle("browser.nav", func(p any) (any, error) {
-		var pm brwNavParams
+
+	// --- Browser interaction (flattened top-level) ---
+	s.rpcSrv.Handle("snapshot", func(p any) (any, error) {
+		var pm brwPageParams
 		reparam(p, &pm)
-		return map[string]bool{"ok": true}, s.brwMgr.Nav(pm.Project, pm.Tab, pm.URL)
+		return s.brwMgr.Snapshot(pm.Project, pm.Page)
 	})
-	s.rpcSrv.Handle("browser.click", func(p any) (any, error) {
-		var pm brwClickParams
+	s.rpcSrv.Handle("goto", func(p any) (any, error) {
+		var pm brwGotoParams
 		reparam(p, &pm)
-		return map[string]bool{"ok": true}, s.brwMgr.Click(pm.Project, pm.Tab, pm.Selector)
+		return map[string]bool{"ok": true}, s.brwMgr.Nav(pm.Project, pm.Page, pm.URL)
 	})
-	s.rpcSrv.Handle("browser.type", func(p any) (any, error) {
+	s.rpcSrv.Handle("click", func(p any) (any, error) {
+		var pm brwElementParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.Click(pm.Project, pm.Page, pm.Element)
+	})
+	s.rpcSrv.Handle("type", func(p any) (any, error) {
 		var pm brwTypeParams
 		reparam(p, &pm)
-		return map[string]bool{"ok": true}, s.brwMgr.Type(pm.Project, pm.Tab, pm.Selector, pm.Text)
+		return map[string]bool{"ok": true}, s.brwMgr.TypeText(pm.Project, pm.Page, pm.Input)
 	})
-	s.rpcSrv.Handle("browser.screenshot", func(p any) (any, error) {
-		var pm brwTabIDParams
+	s.rpcSrv.Handle("eval", func(p any) (any, error) {
+		var pm brwEvalParams
 		reparam(p, &pm)
-		buf, err := s.brwMgr.Screenshot(pm.Project, pm.Tab)
+		return s.brwMgr.Eval(pm.Project, pm.Page, pm.Expression)
+	})
+	s.rpcSrv.Handle("screenshot", func(p any) (any, error) {
+		var pm brwPageParams
+		reparam(p, &pm)
+		buf, err := s.brwMgr.Screenshot(pm.Project, pm.Page)
 		if err != nil {
 			return nil, err
 		}
 		return map[string]string{"data": base64.StdEncoding.EncodeToString(buf)}, nil
 	})
-	s.rpcSrv.Handle("browser.eval", func(p any) (any, error) {
-		var pm brwEvalParams
+
+	// --- Browser interaction P1 (flattened top-level) ---
+	s.rpcSrv.Handle("fill", func(p any) (any, error) {
+		var pm brwFillParams
 		reparam(p, &pm)
-		return s.brwMgr.Eval(pm.Project, pm.Tab, pm.Expr)
+		return map[string]bool{"ok": true}, s.brwMgr.Fill(pm.Project, pm.Page, pm.Element, pm.Value)
 	})
+	s.rpcSrv.Handle("select", func(p any) (any, error) {
+		var pm brwFillParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.Select(pm.Project, pm.Page, pm.Element, pm.Value)
+	})
+	s.rpcSrv.Handle("hover", func(p any) (any, error) {
+		var pm brwElementParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.Hover(pm.Project, pm.Page, pm.Element)
+	})
+	s.rpcSrv.Handle("keypress", func(p any) (any, error) {
+		var pm brwKeypressParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.KeyPress(pm.Project, pm.Page, pm.Key)
+	})
+	s.rpcSrv.Handle("scroll", func(p any) (any, error) {
+		var pm brwScrollParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.Scroll(pm.Project, pm.Page, pm.Direction, pm.Amount)
+	})
+	s.rpcSrv.Handle("back", func(p any) (any, error) {
+		var pm brwPageParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.Back(pm.Project, pm.Page)
+	})
+	s.rpcSrv.Handle("forward", func(p any) (any, error) {
+		var pm brwPageParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.Forward(pm.Project, pm.Page)
+	})
+	s.rpcSrv.Handle("reload", func(p any) (any, error) {
+		var pm brwPageParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.Reload(pm.Project, pm.Page)
+	})
+	s.rpcSrv.Handle("wait", func(p any) (any, error) {
+		var pm brwWaitParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.Wait(pm.Project, pm.Page, pm.TimeoutMs)
+	})
+
+	// --- Tab management P1 ---
+	s.rpcSrv.Handle("tab.show", func(p any) (any, error) {
+		var pm brwPageParams
+		reparam(p, &pm)
+		return s.brwMgr.ShowTab(pm.Project, pm.Page)
+	})
+	s.rpcSrv.Handle("tab.current", func(p any) (any, error) {
+		var pm brwProjectParams
+		reparam(p, &pm)
+		id, err := s.brwMgr.CurrentTab(pm.Project)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"page": id}, nil
+	})
+	s.rpcSrv.Handle("tab.switch", func(p any) (any, error) {
+		var pm brwSwitchParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.brwMgr.SwitchTab(pm.Project, pm.Page, pm.Index)
+	})
+
+	// --- Terminal P1 ---
+	s.rpcSrv.Handle("terminal.show", func(p any) (any, error) {
+		var pm termIDParams
+		reparam(p, &pm)
+		return s.termMgr.Show(pm.Terminal)
+	})
+	s.rpcSrv.Handle("terminal.wait", func(p any) (any, error) {
+		var pm termWaitParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.termMgr.Wait(pm.Terminal, pm.For, pm.TimeoutMs)
+	})
+	s.rpcSrv.Handle("terminal.rename", func(p any) (any, error) {
+		var pm termRenameParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.termMgr.Rename(pm.Terminal, pm.Title)
+	})
+	s.rpcSrv.Handle("terminal.close", func(p any) (any, error) {
+		var pm termIDParams
+		reparam(p, &pm)
+		return map[string]bool{"ok": true}, s.termMgr.Kill(pm.Terminal)
+	})
+
+	// --- GUI helpers (WebSocket screencast bridge, internal) ---
 	s.rpcSrv.Handle("browser.clickat", func(p any) (any, error) {
 		var pm brwClickAtParams
 		reparam(p, &pm)
@@ -270,14 +428,6 @@ func (s *Server) registerHandlers() {
 		var pm brwPressKeyParams
 		reparam(p, &pm)
 		return map[string]bool{"ok": true}, s.brwMgr.PressKey(pm.Project, pm.Tab, pm.KeyCode)
-	})
-	s.rpcSrv.Handle("browser.list", func(_ any) (any, error) {
-		return s.brwMgr.List(), nil
-	})
-	s.rpcSrv.Handle("browser.kill", func(p any) (any, error) {
-		var pm brwProjectParams
-		reparam(p, &pm)
-		return map[string]bool{"ok": true}, s.brwMgr.Kill(pm.Project)
 	})
 }
 

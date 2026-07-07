@@ -8,7 +8,11 @@ package cef
 
 /*
 #cgo CFLAGS: -DCEF_STRING_TYPE_UTF16
-#cgo LDFLAGS: -lcef
+// Linux/macOS link libcef at build time. Windows loads libcef.dll dynamically
+// at runtime via cef_bridge_load (LoadLibrary) — zig cc/LLD cannot link MSVC's
+// libcef.lib, so we avoid the link-time dependency entirely on Windows.
+#cgo linux LDFLAGS: -lcef
+#cgo darwin LDFLAGS: -lcef
 
 // Build-time env vars (set by Makefile or build script):
 //   CGO_CFLAGS="-I$CEF_DIR"              ($CEF_DIR/include/capi/ exists)
@@ -16,6 +20,7 @@ package cef
 
 #include <stdlib.h>
 
+int cef_bridge_load(const char* path);
 int cef_bridge_execute_process(int argc, char** argv);
 int cef_bridge_initialize(int argc, char** argv, const char* framework_dir, const char* resources_dir, const char* locales_dir, const char* subprocess_path);
 int cef_bridge_create_browser(const char* url, int width, int height);
@@ -27,8 +32,23 @@ void cef_bridge_shutdown(void);
 import "C"
 import (
 	"os"
+	"path/filepath"
 	"unsafe"
 )
+
+// Load dynamically loads the CEF library. On Windows this loads libcef.dll
+// via LoadLibrary (avoiding the need for an MSVC import library when building
+// with zig cc). On Linux/macOS it is a no-op — the library is linked at build
+// time via #cgo LDFLAGS. Must be called before ExecuteProcess/Initialize.
+func Load() bool {
+	var cPath *C.char
+	if dir := CEFDir(); dir != "" {
+		// Only Windows uses this path; on Unix cef_bridge_load is a no-op.
+		cPath = C.CString(filepath.Join(dir, "libcef.dll"))
+		defer C.free(unsafe.Pointer(cPath))
+	}
+	return C.cef_bridge_load(cPath) != 0
+}
 
 // ExecuteProcess checks if this is a CEF subprocess and runs it.
 // Returns >=0 if it was a subprocess (caller should exit with that code).

@@ -8,22 +8,23 @@ import (
 	"sync"
 	"time"
 
-	"github.com/creack/pty"
 	"github.com/google/uuid"
 )
 
 // Session is a single PTY terminal session.
 type Session struct {
-	ID          string
-	Project     string
-	Cwd         string
-	cmd         *exec.Cmd
-	pty         *os.File
-	output      []byte // ring buffer of recent output
-	mu          sync.Mutex
-	subscribers []chan []byte // fan-out: one channel per WebSocket client
-	subMu       sync.Mutex
-	createdAt   time.Time
+	ID           string
+	Project      string
+	Cwd          string
+	Title        string
+	pty          PTY
+	output       []byte // ring buffer of recent output
+	mu           sync.Mutex
+	subscribers  []chan []byte // fan-out: one channel per WebSocket client
+	subMu        sync.Mutex
+	createdAt    time.Time
+	done         chan struct{} // closed when PTY process exits
+	lastOutputAt time.Time
 }
 
 const maxOutputBuffer = 256 * 1024 // 256KB ring buffer
@@ -42,14 +43,11 @@ func (m *Manager) Create(project, cwd string) (string, error) {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/bash"
-	}
+	shell := defaultShell()
 	cmd := exec.Command(shell)
 	cmd.Dir = cwd
 	cmd.Env = os.Environ()
-	f, err := pty.Start(cmd)
+	p, err := newPTY(cmd)
 	if err != nil {
 		return "", fmt.Errorf("pty start: %w", err)
 	}
@@ -58,16 +56,16 @@ func (m *Manager) Create(project, cwd string) (string, error) {
 		ID:        id,
 		Project:   project,
 		Cwd:       cwd,
-		cmd:       cmd,
-		pty:       f,
+		pty:       p,
 		createdAt: time.Now(),
+		done:      make(chan struct{}),
 	}
 	m.sessions.Store(id, s)
 	// Drain PTY output into buffer + fan-out to all subscribers
 	go func() {
 		buf := make([]byte, 4096)
 		for {
-			n, err := f.Read(buf)
+			n, err := p.Read(buf)
 			if n > 0 {
 				data := make([]byte, n)
 				copy(data, buf[:n])
@@ -76,6 +74,7 @@ func (m *Manager) Create(project, cwd string) (string, error) {
 				if len(s.output) > maxOutputBuffer {
 					s.output = s.output[len(s.output)-maxOutputBuffer:]
 				}
+				s.lastOutputAt = time.Now()
 				s.mu.Unlock()
 				s.subMu.Lock()
 				alive := s.subscribers[:0]
@@ -101,6 +100,7 @@ func (m *Manager) Create(project, cwd string) (string, error) {
 		}
 		s.subscribers = nil
 		s.subMu.Unlock()
+		close(s.done)
 		m.sessions.Delete(id)
 	}()
 	return id, nil
@@ -167,6 +167,7 @@ type ListInfo struct {
 	ID        string    `json:"id"`
 	Project   string    `json:"project"`
 	Cwd       string    `json:"cwd"`
+	Title     string    `json:"title"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -174,7 +175,10 @@ func (m *Manager) List() []ListInfo {
 	var list []ListInfo
 	m.sessions.Range(func(key, value any) bool {
 		s := value.(*Session)
-		list = append(list, ListInfo{ID: s.ID, Project: s.Project, Cwd: s.Cwd, CreatedAt: s.createdAt})
+		s.mu.Lock()
+		title := s.Title
+		s.mu.Unlock()
+		list = append(list, ListInfo{ID: s.ID, Project: s.Project, Cwd: s.Cwd, Title: title, CreatedAt: s.createdAt})
 		return true
 	})
 	return list
@@ -188,7 +192,6 @@ func (m *Manager) Kill(id string) error {
 	}
 	s := v.(*Session)
 	s.pty.Close()
-	s.cmd.Process.Kill()
 	m.sessions.Delete(id)
 	return nil
 }
@@ -201,5 +204,96 @@ func (m *Manager) Resize(id string, rows, cols int) error {
 		return fmt.Errorf("session not found: %s", id)
 	}
 	s := v.(*Session)
-	return pty.Setsize(s.pty, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
+	return s.pty.Resize(rows, cols)
+}
+
+// ShowInfo describes a session with a preview of recent output.
+type ShowInfo struct {
+	ID        string    `json:"id"`
+	Project   string    `json:"project"`
+	Cwd       string    `json:"cwd"`
+	Title     string    `json:"title"`
+	CreatedAt time.Time `json:"createdAt"`
+	Preview   string    `json:"preview"`
+}
+
+// Show returns metadata and a preview of recent output for a session.
+func (m *Manager) Show(id string) (*ShowInfo, error) {
+	v, ok := m.sessions.Load(id)
+	if !ok {
+		return nil, fmt.Errorf("session not found: %s", id)
+	}
+	s := v.(*Session)
+	s.mu.Lock()
+	title := s.Title
+	preview := string(s.output)
+	if len(preview) > 1024 {
+		preview = preview[len(preview)-1024:]
+	}
+	s.mu.Unlock()
+	return &ShowInfo{
+		ID:        s.ID,
+		Project:   s.Project,
+		Cwd:       s.Cwd,
+		Title:     title,
+		CreatedAt: s.createdAt,
+		Preview:   preview,
+	}, nil
+}
+
+// Wait blocks until a condition is met or timeout.
+// condition: "exit" (wait for PTY process to exit) or "tui-idle" (no output for 500ms).
+func (m *Manager) Wait(id, condition string, timeoutMs int) error {
+	v, ok := m.sessions.Load(id)
+	if !ok {
+		if condition == "exit" {
+			return nil
+		}
+		return fmt.Errorf("session not found: %s", id)
+	}
+	s := v.(*Session)
+	if timeoutMs <= 0 {
+		timeoutMs = 30000
+	}
+	timeout := time.After(time.Duration(timeoutMs) * time.Millisecond)
+	switch condition {
+	case "exit":
+		select {
+		case <-s.done:
+			return nil
+		case <-timeout:
+			return fmt.Errorf("timeout waiting for exit")
+		}
+	case "tui-idle":
+		for {
+			select {
+			case <-s.done:
+				return nil
+			case <-timeout:
+				return fmt.Errorf("timeout waiting for tui-idle")
+			case <-time.After(100 * time.Millisecond):
+				s.mu.Lock()
+				idle := time.Since(s.lastOutputAt)
+				s.mu.Unlock()
+				if idle > 500*time.Millisecond {
+					return nil
+				}
+			}
+		}
+	default:
+		return fmt.Errorf("unknown wait condition: %s (use exit or tui-idle)", condition)
+	}
+}
+
+// Rename sets the title of a session.
+func (m *Manager) Rename(id, title string) error {
+	v, ok := m.sessions.Load(id)
+	if !ok {
+		return fmt.Errorf("session not found: %s", id)
+	}
+	s := v.(*Session)
+	s.mu.Lock()
+	s.Title = title
+	s.mu.Unlock()
+	return nil
 }
