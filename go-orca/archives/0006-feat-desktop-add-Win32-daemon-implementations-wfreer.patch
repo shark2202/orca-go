@@ -1,0 +1,552 @@
+From 3e19f81e2ff221c86704c90fef5474b954e9f2d2 Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Fri, 3 Jul 2026 17:23:30 +0800
+Subject: [PATCH 06/16] =?UTF-8?q?feat(desktop):=20add=20Win32=20daemon=20i?=
+ =?UTF-8?q?mplementations=20=E2=80=94=20wfreerdp=20launch,=20account=20man?=
+ =?UTF-8?q?agement,=20WTS=20injection?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ go-orca/internal/desktop/account_other.go   |  21 +++
+ go-orca/internal/desktop/account_windows.go | 146 ++++++++++++++++
+ go-orca/internal/desktop/inject_other.go    |  33 ++++
+ go-orca/internal/desktop/inject_windows.go  | 181 ++++++++++++++++++++
+ go-orca/internal/desktop/rdp_other.go       |  15 ++
+ go-orca/internal/desktop/rdp_windows.go     |  55 ++++++
+ go-orca/internal/desktop/win32_windows.go   |  12 +-
+ 7 files changed, 455 insertions(+), 8 deletions(-)
+ create mode 100644 go-orca/internal/desktop/account_other.go
+ create mode 100644 go-orca/internal/desktop/account_windows.go
+ create mode 100644 go-orca/internal/desktop/inject_other.go
+ create mode 100644 go-orca/internal/desktop/inject_windows.go
+ create mode 100644 go-orca/internal/desktop/rdp_other.go
+ create mode 100644 go-orca/internal/desktop/rdp_windows.go
+
+diff --git a/go-orca/internal/desktop/account_other.go b/go-orca/internal/desktop/account_other.go
+new file mode 100644
+index 000000000..79eba2cb7
+--- /dev/null
++++ b/go-orca/internal/desktop/account_other.go
+@@ -0,0 +1,21 @@
++//go:build !windows
++
++package desktop
++
++type accountReal struct{}
++
++func newAccountReal() *accountReal {
++	return &accountReal{}
++}
++
++func (a *accountReal) CreateUser(username, password string) error {
++	return ErrPlatformNotSupported
++}
++
++func (a *accountReal) AddToUsersGroup(username string) error {
++	return ErrPlatformNotSupported
++}
++
++func (a *accountReal) DeleteUser(username string) error {
++	return ErrPlatformNotSupported
++}
+diff --git a/go-orca/internal/desktop/account_windows.go b/go-orca/internal/desktop/account_windows.go
+new file mode 100644
+index 000000000..07e501366
+--- /dev/null
++++ b/go-orca/internal/desktop/account_windows.go
+@@ -0,0 +1,146 @@
++//go:build windows
++
++package desktop
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"fmt"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++var (
++	modNetapi32 = windows.NewLazySystemDLL("netapi32.dll")
++
++	procNetUserAdd              = modNetapi32.NewProc("NetUserAdd")
++	procNetUserDel              = modNetapi32.NewProc("NetUserDel")
++	procNetLocalGroupAddMembers = modNetapi32.NewProc("NetLocalGroupAddMembers")
++)
++
++const (
++	USER_PRIV_USER        = 1
++	UF_SCRIPT             = 0x0001
++	UF_DONT_EXPIRE_PASSWD = 0x10000
++	NERR_UserNotFound     = 2221
++)
++
++type userInfo1 struct {
++	Name        *uint16
++	Password    *uint16
++	PasswordAge uint32
++	Priv        uint32
++	HomeDir     *uint16
++	Comment     *uint16
++	Flags       uint32
++	ScriptPath  *uint16
++}
++
++type localGroupMembersInfo3 struct {
++	DomainAndName *uint16
++}
++
++type accountReal struct{}
++
++func newAccountReal() *accountReal {
++	return &accountReal{}
++}
++
++func generatePassword(length int) (string, error) {
++	bytes := make([]byte, length)
++	if _, err := rand.Read(bytes); err != nil {
++		return "", fmt.Errorf("crypto/rand: %w", err)
++	}
++	return hex.EncodeToString(bytes)[:length], nil
++}
++
++func (a *accountReal) CreateUser(username, password string) error {
++	if password == "" {
++		var err error
++		password, err = generatePassword(16)
++		if err != nil {
++			return fmt.Errorf("generate password: %w", err)
++		}
++	}
++
++	userNamePtr, err := windows.UTF16PtrFromString(username)
++	if err != nil {
++		return fmt.Errorf("username: %w", err)
++	}
++	passwordPtr, err := windows.UTF16PtrFromString(password)
++	if err != nil {
++		return fmt.Errorf("password: %w", err)
++	}
++
++	ui := userInfo1{
++		Name:     userNamePtr,
++		Password: passwordPtr,
++		Priv:     USER_PRIV_USER,
++		Flags:    UF_SCRIPT | UF_DONT_EXPIRE_PASSWD,
++	}
++
++	ret, _, _ := procNetUserAdd.Call(
++		0,
++		1,
++		uintptr(unsafe.Pointer(&ui)),
++		0,
++	)
++	if ret != 0 {
++		return fmt.Errorf("NetUserAdd: %s (code %d)", syscallErr(ret), ret)
++	}
++
++	return nil
++}
++
++func (a *accountReal) AddToUsersGroup(username string) error {
++	domainAndName, err := windows.UTF16PtrFromString(username)
++	if err != nil {
++		return fmt.Errorf("username: %w", err)
++	}
++
++	usersGroup, err := windows.UTF16PtrFromString("Users")
++	if err != nil {
++		return fmt.Errorf("group name: %w", err)
++	}
++
++	mi := localGroupMembersInfo3{DomainAndName: domainAndName}
++
++	ret, _, _ := procNetLocalGroupAddMembers.Call(
++		0,
++		uintptr(unsafe.Pointer(usersGroup)),
++		3,
++		uintptr(unsafe.Pointer(&mi)),
++		1,
++	)
++	if ret != 0 {
++		return fmt.Errorf("NetLocalGroupAddMembers: %s (code %d)", syscallErr(ret), ret)
++	}
++
++	return nil
++}
++
++func (a *accountReal) DeleteUser(username string) error {
++	userNamePtr, err := windows.UTF16PtrFromString(username)
++	if err != nil {
++		return fmt.Errorf("username: %w", err)
++	}
++
++	ret, _, _ := procNetUserDel.Call(
++		0,
++		uintptr(unsafe.Pointer(userNamePtr)),
++	)
++	if ret != 0 {
++		if ret == NERR_UserNotFound {
++			return nil
++		}
++		return fmt.Errorf("NetUserDel: %s (code %d)", syscallErr(ret), ret)
++	}
++
++	return nil
++}
++
++func syscallErr(code uintptr) string {
++	// netapi32 errors are not standard Win32 codes; return as hex
++	return fmt.Sprintf("error 0x%X", code)
++}
+diff --git a/go-orca/internal/desktop/inject_other.go b/go-orca/internal/desktop/inject_other.go
+new file mode 100644
+index 000000000..dc2be313e
+--- /dev/null
++++ b/go-orca/internal/desktop/inject_other.go
+@@ -0,0 +1,33 @@
++//go:build !windows
++
++package desktop
++
++import "os"
++
++type wtsInject struct{}
++
++func newWTSReal() *wtsInject {
++	return &wtsInject{}
++}
++
++type injectReal struct{}
++
++func newInjectReal() *injectReal {
++	return &injectReal{}
++}
++
++func (w *wtsInject) EnumerateSessions() ([]WTSSession, error) {
++	return nil, ErrPlatformNotSupported
++}
++
++func (w *wtsInject) QueryUserToken(sessionID uint32) (Token, error) {
++	return 0, ErrPlatformNotSupported
++}
++
++func (w *wtsInject) LogoffSession(sessionID uint32) error {
++	return ErrPlatformNotSupported
++}
++
++func (inj *injectReal) InjectAsUser(token Token, exePath, cmdline string) (*os.Process, error) {
++	return nil, ErrPlatformNotSupported
++}
+diff --git a/go-orca/internal/desktop/inject_windows.go b/go-orca/internal/desktop/inject_windows.go
+new file mode 100644
+index 000000000..ba6759a83
+--- /dev/null
++++ b/go-orca/internal/desktop/inject_windows.go
+@@ -0,0 +1,181 @@
++//go:build windows
++
++package desktop
++
++import (
++	"fmt"
++	"os"
++	"strings"
++	"syscall"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++var (
++	modWtsapi32 = windows.NewLazySystemDLL("wtsapi32.dll")
++
++	procWTSEnumerateSessionsW = modWtsapi32.NewProc("WTSEnumerateSessionsW")
++	procWTSQueryUserToken     = modWtsapi32.NewProc("WTSQueryUserToken")
++	procWTSLogoffSession      = modWtsapi32.NewProc("WTSLogoffSession")
++	procWTSFreeMemory         = modWtsapi32.NewProc("WTSFreeMemory")
++
++	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
++
++	procCreateProcessAsUserW = modKernel32.NewProc("CreateProcessAsUserW")
++
++	modUserenv = windows.NewLazySystemDLL("userenv.dll")
++
++	procCreateEnvironmentBlock  = modUserenv.NewProc("CreateEnvironmentBlock")
++	procDestroyEnvironmentBlock = modUserenv.NewProc("DestroyEnvironmentBlock")
++)
++
++const (
++	WTS_CURRENT_SERVER = 0
++
++	WTSActive       = 0
++	WTSDisconnected = 1
++
++	CREATE_UNICODE_ENVIRONMENT = 0x00000400
++	CREATE_NO_WINDOW           = 0x08000000
++)
++
++type wtsInject struct{}
++
++func newWTSReal() *wtsInject {
++	return &wtsInject{}
++}
++
++type injectReal struct {
++	wts *wtsInject
++}
++
++func newInjectReal() *injectReal {
++	return &injectReal{wts: newWTSReal()}
++}
++
++func (w *wtsInject) EnumerateSessions() ([]WTSSession, error) {
++	var pSessionInfo uintptr
++	var count uint32
++
++	ret, _, _ := procWTSEnumerateSessionsW.Call(
++		uintptr(WTS_CURRENT_SERVER),
++		0,
++		1,
++		uintptr(unsafe.Pointer(&pSessionInfo)),
++		uintptr(unsafe.Pointer(&count)),
++	)
++	if ret == 0 {
++		return nil, fmt.Errorf("WTSEnumerateSessionsW: %w", windows.GetLastError())
++	}
++	defer procWTSFreeMemory.Call(pSessionInfo)
++
++	type wtsSessionInfoW struct {
++		SessionID      uint32
++		WinStationName *uint16
++		State          uint32
++	}
++
++	var sessions []WTSSession
++	infoSize := unsafe.Sizeof(wtsSessionInfoW{})
++	for i := uint32(0); i < count; i++ {
++		info := (*wtsSessionInfoW)(unsafe.Pointer(pSessionInfo + uintptr(i)*infoSize))
++		state := ""
++		switch info.State {
++		case WTSActive:
++			state = "Active"
++		case WTSDisconnected:
++			state = "Disconnected"
++		default:
++			state = fmt.Sprintf("Unknown(%d)", info.State)
++		}
++		sessions = append(sessions, WTSSession{
++			ID:    info.SessionID,
++			State: state,
++		})
++	}
++
++	return sessions, nil
++}
++
++func (w *wtsInject) QueryUserToken(sessionID uint32) (Token, error) {
++	var token syscall.Token
++	ret, _, _ := procWTSQueryUserToken.Call(
++		uintptr(sessionID),
++		uintptr(unsafe.Pointer(&token)),
++	)
++	if ret == 0 {
++		err := windows.GetLastError()
++		msg := err.Error()
++		if strings.Contains(msg, "1314") {
++			msg += " (missing SE_TCB_NAME privilege — run as SYSTEM)"
++		}
++		return 0, fmt.Errorf("WTSQueryUserToken: %s", msg)
++	}
++	return Token(token), nil
++}
++
++func (w *wtsInject) LogoffSession(sessionID uint32) error {
++	ret, _, _ := procWTSLogoffSession.Call(
++		uintptr(WTS_CURRENT_SERVER),
++		uintptr(sessionID),
++		0,
++	)
++	if ret == 0 {
++		return fmt.Errorf("WTSLogoffSession: %w", windows.GetLastError())
++	}
++	return nil
++}
++
++func (inj *injectReal) InjectAsUser(token Token, exePath, cmdline string) (*os.Process, error) {
++	exePtr, err := windows.UTF16PtrFromString(exePath)
++	if err != nil {
++		return nil, fmt.Errorf("exe path: %w", err)
++	}
++	cmdPtr, err := windows.UTF16PtrFromString(cmdline)
++	if err != nil {
++		return nil, fmt.Errorf("cmdline: %w", err)
++	}
++
++	var envBlock uintptr
++	ret, _, _ := procCreateEnvironmentBlock.Call(
++		uintptr(unsafe.Pointer(&envBlock)),
++		uintptr(syscall.Token(token)),
++		0,
++	)
++	if ret == 0 {
++		return nil, fmt.Errorf("CreateEnvironmentBlock: %w", windows.GetLastError())
++	}
++	defer procDestroyEnvironmentBlock.Call(envBlock)
++
++	var si syscall.StartupInfo
++	var pi syscall.ProcessInformation
++
++	flags := uint32(CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW)
++
++	err = syscall.CreateProcessAsUser(
++		syscall.Token(token),
++		exePtr,
++		cmdPtr,
++		nil,
++		nil,
++		false,
++		flags,
++		(*uint16)(unsafe.Pointer(envBlock)),
++		nil,
++		&si,
++		&pi,
++	)
++	if err != nil {
++		return nil, fmt.Errorf("CreateProcessAsUser: %w", err)
++	}
++	syscall.CloseHandle(pi.Thread)
++
++	proc, err := os.FindProcess(int(pi.ProcessId))
++	if err != nil {
++		return nil, fmt.Errorf("FindProcess: %w", err)
++	}
++	syscall.CloseHandle(pi.Process)
++
++	return proc, nil
++}
+diff --git a/go-orca/internal/desktop/rdp_other.go b/go-orca/internal/desktop/rdp_other.go
+new file mode 100644
+index 000000000..209627e2b
+--- /dev/null
++++ b/go-orca/internal/desktop/rdp_other.go
+@@ -0,0 +1,15 @@
++//go:build !windows
++
++package desktop
++
++import "os"
++
++type rdpReal struct{}
++
++func newRDPReal() *rdpReal {
++	return &rdpReal{}
++}
++
++func (r *rdpReal) Launch(user, password string, w, h int, workDir string) (*os.Process, error) {
++	return nil, ErrPlatformNotSupported
++}
+diff --git a/go-orca/internal/desktop/rdp_windows.go b/go-orca/internal/desktop/rdp_windows.go
+new file mode 100644
+index 000000000..6afe51fb1
+--- /dev/null
++++ b/go-orca/internal/desktop/rdp_windows.go
+@@ -0,0 +1,55 @@
++//go:build windows
++
++package desktop
++
++import (
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++)
++
++type rdpReal struct{}
++
++func newRDPReal() *rdpReal {
++	return &rdpReal{}
++}
++
++func (r *rdpReal) Launch(user, password string, w, h int, workDir string) (*os.Process, error) {
++	if err := os.MkdirAll(workDir, 0700); err != nil {
++		return nil, fmt.Errorf("create workdir: %w", err)
++	}
++
++	logPath := filepath.Join(workDir, "wfreerdp.log")
++	logFile, err := os.Create(logPath)
++	if err != nil {
++		return nil, fmt.Errorf("create log file: %w", err)
++	}
++
++	args := []string{
++		"/cert-ignore",
++		"/u:" + user,
++		"/p:" + password,
++		"/v:localhost",
++		"/w:" + strconv.Itoa(w),
++		"/h:" + strconv.Itoa(h),
++	}
++
++	cmd := exec.Command("wfreerdp.exe", args...)
++	cmd.Dir = workDir
++	cmd.Stdout = logFile
++	cmd.Stderr = logFile
++
++	if err := cmd.Start(); err != nil {
++		logFile.Close()
++		return nil, fmt.Errorf("launch wfreerdp: %w", err)
++	}
++
++	pidPath := filepath.Join(workDir, "wfreerdp.pid")
++	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)), 0600); err != nil {
++		return nil, fmt.Errorf("write PID file: %w", err)
++	}
++
++	return cmd.Process, nil
++}
+diff --git a/go-orca/internal/desktop/win32_windows.go b/go-orca/internal/desktop/win32_windows.go
+index 0a62238d7..46eb7d13d 100644
+--- a/go-orca/internal/desktop/win32_windows.go
++++ b/go-orca/internal/desktop/win32_windows.go
+@@ -7,27 +7,23 @@ import (
+ )
+ 
+ // NewWTSSessionAPI returns the real WTS implementation on Windows.
+-// Real implementation is added in T16 (inject_windows.go).
+ func NewWTSSessionAPI() (WTSSessionAPI, error) {
+-	return nil, ErrPlatformNotSupported
++	return newWTSReal(), nil
+ }
+ 
+ // NewAccountAPI returns the real account implementation on Windows.
+-// Real implementation is added in T15 (account_windows.go).
+ func NewAccountAPI() (AccountAPI, error) {
+-	return nil, ErrPlatformNotSupported
++	return newAccountReal(), nil
+ }
+ 
+ // NewProcessInjector returns the real process injector on Windows.
+-// Real implementation is added in T16 (inject_windows.go).
+ func NewProcessInjector() (ProcessInjector, error) {
+-	return nil, ErrPlatformNotSupported
++	return newInjectReal(), nil
+ }
+ 
+ // NewRDPLauncher returns the real RDP launcher on Windows.
+-// Real implementation is added in T14 (rdp_windows.go).
+ func NewRDPLauncher() (RDPLauncher, error) {
+-	return nil, ErrPlatformNotSupported
++	return newRDPReal(), nil
+ }
+ 
+ // RecoverOrphans scans for orphaned sessions on Windows.
+-- 
+2.53.0.windows.1
+

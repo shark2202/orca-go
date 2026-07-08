@@ -1,0 +1,27 @@
+From 9d5b79d18755a70dfaf2b0474f3b25e019d7e78a Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Mon, 6 Jul 2026 13:28:16 +0800
+Subject: [PATCH 14/16] =?UTF-8?q?chore(desktop):=20advance=20comet=20phase?=
+ =?UTF-8?q?=20build=E2=86=92verify=20after=20code=20review=20fixes?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../openspec/changes/virtual-desktop-computer-use/.comet.yaml   | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/go-orca/openspec/changes/virtual-desktop-computer-use/.comet.yaml b/go-orca/openspec/changes/virtual-desktop-computer-use/.comet.yaml
+index 15c183734..0009c8f67 100644
+--- a/go-orca/openspec/changes/virtual-desktop-computer-use/.comet.yaml
++++ b/go-orca/openspec/changes/virtual-desktop-computer-use/.comet.yaml
+@@ -1,5 +1,5 @@
+ workflow: full
+-phase: build
++phase: verify
+ context_compression: off
+ build_mode: executing-plans
+ build_pause: null
+-- 
+2.53.0.windows.1
+

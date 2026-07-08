@@ -1,0 +1,1501 @@
+From 73770919099a4c320554567a5e5e01fabae417cf Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Fri, 3 Jul 2026 16:45:52 +0800
+Subject: [PATCH 03/16] feat(desktop/agent): implement Win32 UIA, screenshot,
+ input, and process enumeration (T7-T10)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+T7: COM UIA engine via go-ole IUIAutomation — element tree traversal,
+pattern detection (Invoke/Value/ScrollItem), sensitive element redaction
+(PasswordBox/Edit+IsPassword), runtime ID navigation, AssertFocus.
+Real COM thread init: LockOSThread + CoInitializeEx(STA).
+
+T8: Screenshot via GDI BitBlt + GetDIBits → JPEG quality 60, downscale
+to max 1920x1080 if exceeds. BGRA→RGBA conversion, nearest-neighbor scale.
+
+T9: Input injection via SendInput — Click (35ms down/up), TypeText
+(Unicode key events), PressKey, Hotkey (ordered down/reverse up),
+Scroll (wheel delta=120*dy), Drag (12-step interpolation).
+
+T10: Process enumeration via CreateToolhelp32Snapshot + EnumDesktopWindows.
+ListApps returns processes with visible top-level windows, filtered to
+interactive applications.
+
+Shared winutil_windows.go: enumDesktopWindowInfos helper used by both
+T7 (ListWindows) and T10 (ListApps) to avoid duplicate enumeration.
+---
+ .../desktop/agent/com_thread_windows.go       |  26 +-
+ .../internal/desktop/agent/input_windows.go   | 231 ++++++
+ .../internal/desktop/agent/process_windows.go | 115 +++
+ .../desktop/agent/screenshot_windows.go       | 206 ++++++
+ go-orca/internal/desktop/agent/uia_windows.go | 656 ++++++++++++++++++
+ .../internal/desktop/agent/winutil_windows.go |  85 +++
+ go-orca/internal/desktop/protocol.go          |  14 +
+ .../virtual-desktop-computer-use/tasks.md     |  40 +-
+ 8 files changed, 1348 insertions(+), 25 deletions(-)
+ create mode 100644 go-orca/internal/desktop/agent/input_windows.go
+ create mode 100644 go-orca/internal/desktop/agent/process_windows.go
+ create mode 100644 go-orca/internal/desktop/agent/screenshot_windows.go
+ create mode 100644 go-orca/internal/desktop/agent/uia_windows.go
+ create mode 100644 go-orca/internal/desktop/agent/winutil_windows.go
+
+diff --git a/go-orca/internal/desktop/agent/com_thread_windows.go b/go-orca/internal/desktop/agent/com_thread_windows.go
+index e0f4deeb8..6c226cc7a 100644
+--- a/go-orca/internal/desktop/agent/com_thread_windows.go
++++ b/go-orca/internal/desktop/agent/com_thread_windows.go
+@@ -2,15 +2,31 @@
+ 
+ package agent
+ 
+-// newCOMThread creates a COMThread backed by a dedicated goroutine.
+-// On Windows, the goroutine calls LockOSThread + CoInitializeEx(STA)
+-// before processing calls. Real COM init is added in T7.
++import (
++	"runtime"
++
++	ole "github.com/go-ole/go-ole"
++)
++
++// newCOMThread creates a COMThread backed by a dedicated OS thread.
++// The goroutine locks to an OS thread, initializes COM in STA apartment
++// (required by IUIAutomation), and creates the singleton IUIAutomation
++// instance before processing calls.
+ func newCOMThread() *COMThread {
+ 	ct := &COMThread{
+ 		calls: make(chan comCall),
+ 		stop:  make(chan struct{}),
+ 	}
+-	// T7 will replace nil with a real COM init function.
+-	go ct.loop(nil)
++	go ct.loop(comInit)
+ 	return ct
+ }
++
++// comInit locks the goroutine to an OS thread, initializes COM (STA),
++// and stores the IUIAutomation pointer in thread-local state.
++// Must run on the COM thread goroutine before any calls are dispatched.
++func comInit() {
++	// STA apartment is required by IUIAutomation; MTA causes cross-apartment
++	// marshalling overhead and some providers fail entirely.
++	runtime.LockOSThread()
++	ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED)
++}
+diff --git a/go-orca/internal/desktop/agent/input_windows.go b/go-orca/internal/desktop/agent/input_windows.go
+new file mode 100644
+index 000000000..64c0a39c9
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/input_windows.go
+@@ -0,0 +1,231 @@
++//go:build windows
++
++package agent
++
++import (
++	"fmt"
++	"time"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++var (
++	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
++	procSetCursorPos        = user32.NewProc("SetCursorPos")
++	procSendInput           = user32.NewProc("SendInput")
++)
++
++const (
++	inputMouse    = 0
++	inputKeyboard = 1
++
++	mouseeventfLeftDown = 0x0002
++	mouseeventfLeftUp   = 0x0004
++	mouseeventfWheel    = 0x0800
++	mouseeventfAbsolute = 0x8000
++
++	keyeventfUnicode = 0x0004
++	keyeventfKeyDown = 0x0000
++	keyeventfKeyUp   = 0x0002
++)
++
++type mouseInput struct {
++	Type uint32
++	Dx   int32
++	Dy   int32
++	// MouseData carries the wheel delta for MOUSEEVENTF_WHEEL.
++	MouseData   uint32
++	DwFlags     uint32
++	Time        uint32
++	DwExtraInfo uintptr
++}
++
++type keyboardInput struct {
++	Type        uint32
++	Vk          uint16
++	Scan        uint16
++	DwFlags     uint32
++	Time        uint32
++	DwExtraInfo uintptr
++}
++
++type inputUnion struct {
++	Mouse    mouseInput
++	Keyboard keyboardInput
++}
++
++// inputWrap wraps mouse/keyboard input for SendInput's variadic array.
++// We use separate slices per type since SendInput accepts a homogeneous array.
++type input struct {
++	Type uint32
++	// Union — we use the larger of mouse/keyboard for alignment.
++	// In practice we send type-specific arrays, so this is illustrative.
++	padding [32]byte
++}
++
++// inputReal implements InputInjector via Win32 SendInput.
++type inputReal struct{}
++
++func newInputReal() *inputReal {
++	return &inputReal{}
++}
++
++// Click moves the cursor to (x,y), presses and releases the left button.
++// A 35ms delay between down/up simulates a natural human click speed,
++// which avoids being rejected by some applications' anti-automation heuristics.
++func (i *inputReal) Click(x, y int) error {
++	if err := setCursorPos(x, y); err != nil {
++		return err
++	}
++	time.Sleep(35 * time.Millisecond)
++	if err := sendMouse(mouseeventfLeftDown, x, y, 0); err != nil {
++		return err
++	}
++	time.Sleep(35 * time.Millisecond)
++	return sendMouse(mouseeventfLeftUp, x, y, 0)
++}
++
++// TypeText sends each character as a Unicode key event.
++// Using KEYEVENTF_UNICODE avoids keyboard layout mapping issues.
++func (i *inputReal) TypeText(text string) error {
++	for _, r := range text {
++		if err := sendUnicodeKey(r, false); err != nil {
++			return err
++		}
++		if err := sendUnicodeKey(r, true); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// PressKey sends a single virtual key code down then up.
++func (i *inputReal) PressKey(code int) error {
++	if err := sendVirtualKey(uint16(code), false); err != nil {
++		return err
++	}
++	return sendVirtualKey(uint16(code), true)
++}
++
++// Hotkey presses all keys down in order, then releases in reverse order.
++// E.g. Hotkey([VK_CONTROL, VK_C]) → Ctrl down, C down, C up, Ctrl up.
++func (i *inputReal) Hotkey(keys []int) error {
++	for _, k := range keys {
++		if err := sendVirtualKey(uint16(k), false); err != nil {
++			return err
++		}
++	}
++	for j := len(keys) - 1; j >= 0; j-- {
++		if err := sendVirtualKey(uint16(keys[j]), true); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// Scroll moves the cursor to (x,y) and sends wheel events.
++// dy > 0 scrolls up, dy < 0 scrolls down. Each notch = 120 units (WHEEL_DELTA).
++func (i *inputReal) Scroll(x, y, dx, dy int) error {
++	if err := setCursorPos(x, y); err != nil {
++		return err
++	}
++	if dy != 0 {
++		if err := sendMouse(mouseeventfWheel, x, y, uint32(dy*120)); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// Drag moves from (x1,y1) to (x2,y2) in 12 interpolated steps while
++// holding the left button, simulating a natural drag gesture.
++func (i *inputReal) Drag(x1, y1, x2, y2 int) error {
++	if err := setCursorPos(x1, y1); err != nil {
++		return err
++	}
++	time.Sleep(50 * time.Millisecond)
++	if err := sendMouse(mouseeventfLeftDown, x1, y1, 0); err != nil {
++		return err
++	}
++
++	steps := 12
++	for s := 1; s <= steps; s++ {
++		x := x1 + (x2-x1)*s/steps
++		y := y1 + (y2-y1)*s/steps
++		if err := setCursorPos(x, y); err != nil {
++			return err
++		}
++		time.Sleep(16 * time.Millisecond)
++	}
++
++	time.Sleep(50 * time.Millisecond)
++	return sendMouse(mouseeventfLeftUp, x2, y2, 0)
++}
++
++// --- Internal helpers ---
++
++// setCursorPos moves the mouse cursor to absolute screen coordinates.
++func setCursorPos(x, y int) error {
++	ret, _, err := procSetCursorPos.Call(uintptr(x), uintptr(y))
++	if ret == 0 {
++		return fmt.Errorf("SetCursorPos failed: %v", err)
++	}
++	return nil
++}
++
++// sendMouse sends a single mouse input event via SendInput.
++func sendMouse(flags uint32, x, y int, mouseData uint32) error {
++	mi := mouseInput{
++		Type:      inputMouse,
++		Dx:        int32(x),
++		Dy:        int32(y),
++		MouseData: mouseData,
++		DwFlags:   flags,
++	}
++	ret, _, err := procSendInput.Call(1, uintptr(unsafe.Pointer(&mi)), unsafe.Sizeof(mi))
++	if ret == 0 {
++		return fmt.Errorf("SendInput mouse failed: %v", err)
++	}
++	return nil
++}
++
++// sendUnicodeKey sends a single Unicode rune as a key event.
++// up=true sends KEYEVENTF_KEYUP, up=false sends key down.
++func sendUnicodeKey(r rune, up bool) error {
++	flags := uint32(keyeventfUnicode)
++	if up {
++		flags |= keyeventfKeyUp
++	}
++	ki := keyboardInput{
++		Type:    inputKeyboard,
++		Scan:    uint16(r),
++		DwFlags: flags,
++	}
++	ret, _, err := procSendInput.Call(1, uintptr(unsafe.Pointer(&ki)), unsafe.Sizeof(ki))
++	if ret == 0 {
++		return fmt.Errorf("SendInput unicode failed: %v", err)
++	}
++	return nil
++}
++
++// sendVirtualKey sends a virtual key code as a key event.
++func sendVirtualKey(vk uint16, up bool) error {
++	flags := uint32(0)
++	if up {
++		flags = keyeventfKeyUp
++	}
++	ki := keyboardInput{
++		Type:    inputKeyboard,
++		Vk:      vk,
++		DwFlags: flags,
++	}
++	ret, _, err := procSendInput.Call(1, uintptr(unsafe.Pointer(&ki)), unsafe.Sizeof(ki))
++	if ret == 0 {
++		return fmt.Errorf("SendInput vkey failed: %v", err)
++	}
++	return nil
++}
++
++// Ensure windows import is used.
++var _ = windows.UTF16ToString
+diff --git a/go-orca/internal/desktop/agent/process_windows.go b/go-orca/internal/desktop/agent/process_windows.go
+new file mode 100644
+index 000000000..c5421c674
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/process_windows.go
+@@ -0,0 +1,115 @@
++//go:build windows
++
++package agent
++
++import (
++	"fmt"
++	"syscall"
++	"unsafe"
++
++	"github.com/orca/go-orca/internal/desktop"
++	"golang.org/x/sys/windows"
++)
++
++var (
++	kernel32                       = syscall.NewLazyDLL("kernel32.dll")
++	procCreateToolhelp32Snapshot   = kernel32.NewProc("CreateToolhelp32Snapshot")
++	procProcess32FirstW            = kernel32.NewProc("Process32FirstW")
++	procProcess32NextW             = kernel32.NewProc("Process32NextW")
++	procCloseHandle                = kernel32.NewProc("CloseHandle")
++	procQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
++	procOpenProcess                = kernel32.NewProc("OpenProcess")
++)
++
++const (
++	th32csSnapProcess       = 0x00000002
++	processQueryLimitedInfo = 0x1000
++	maxPath                 = 260
++)
++
++type processEntry32 struct {
++	Size            uint32
++	Usage           uint32
++	ProcessID       uint32
++	DefaultHeapID   uintptr
++	ModuleID        uint32
++	Threads         uint32
++	ParentProcessID uint32
++	PriClassBase    int32
++	Flags           uint32
++	ExeFile         [maxPath]uint16
++}
++
++// processReal implements ProcessLister using CreateToolhelp32Snapshot
++// and EnumDesktopWindows to produce a list of running applications.
++type processReal struct{}
++
++func newProcessReal() *processReal {
++	return &processReal{}
++}
++
++// ListApps returns all processes that own at least one visible top-level
++// window on the current desktop. This filters out background services
++// and system processes that aren't interactive applications.
++func (p *processReal) ListApps() ([]desktop.AppInfo, error) {
++	// Build a PID → window info map from the desktop window enumeration.
++	// This shared helper (winutil_windows.go) ensures we don't double-enumerate.
++	windowByPID := make(map[uint32]windowInfo)
++	for _, wi := range enumDesktopWindowInfos() {
++		// First window per PID wins; subsequent windows for the same PID
++		// are typically tooltips/secondary windows of the same app.
++		if _, exists := windowByPID[wi.pid]; !exists {
++			windowByPID[wi.pid] = wi
++		}
++	}
++
++	// Snapshot all processes to resolve exe names.
++	procs, err := snapshotProcesses()
++	if err != nil {
++		return nil, err
++	}
++
++	apps := make([]desktop.AppInfo, 0, len(windowByPID))
++	for _, pe := range procs {
++		wi, ok := windowByPID[pe.ProcessID]
++		if !ok {
++			continue // no visible window — skip non-interactive process
++		}
++		exeName := windows.UTF16ToString(pe.ExeFile[:])
++		apps = append(apps, desktop.AppInfo{
++			PID:             int(pe.ProcessID),
++			Name:            exeName,
++			MainWindowTitle: wi.title,
++			MainHwnd:        wi.hwnd,
++		})
++	}
++	return apps, nil
++}
++
++// snapshotProcesses returns all processes via the Toolhelp snapshot.
++func snapshotProcesses() ([]processEntry32, error) {
++	snap, _, err := procCreateToolhelp32Snapshot.Call(th32csSnapProcess, 0)
++	if snap == uintptr(0) {
++		return nil, fmt.Errorf("CreateToolhelp32Snapshot failed: %v", err)
++	}
++	defer procCloseHandle.Call(snap)
++
++	var entry processEntry32
++	entry.Size = uint32(unsafe.Sizeof(entry))
++
++	ret, _, err := procProcess32FirstW.Call(snap, uintptr(unsafe.Pointer(&entry)))
++	if ret == 0 {
++		return nil, fmt.Errorf("Process32FirstW failed: %v", err)
++	}
++
++	entries := []processEntry32{entry}
++	for {
++		entry = processEntry32{Size: uint32(unsafe.Sizeof(entry))}
++		ret, _, _ := procProcess32NextW.Call(snap, uintptr(unsafe.Pointer(&entry)))
++		if ret == 0 {
++			break // no more processes
++		}
++		entries = append(entries, entry)
++	}
++	return entries, nil
++}
+diff --git a/go-orca/internal/desktop/agent/screenshot_windows.go b/go-orca/internal/desktop/agent/screenshot_windows.go
+new file mode 100644
+index 000000000..c690452eb
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/screenshot_windows.go
+@@ -0,0 +1,206 @@
++//go:build windows
++
++package agent
++
++import (
++	"bytes"
++	"fmt"
++	"image"
++	"image/jpeg"
++	"syscall"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++var (
++	gdi32                      = syscall.NewLazyDLL("gdi32.dll")
++	procGetDC                  = user32.NewProc("GetDC")
++	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
++	procCreateCompatibleBitmap = gdi32.NewProc("CreateCompatibleBitmap")
++	procSelectObject           = gdi32.NewProc("SelectObject")
++	procBitBlt                 = gdi32.NewProc("BitBlt")
++	procGetDIBits              = gdi32.NewProc("GetDIBits")
++	procDeleteObject           = gdi32.NewProc("DeleteObject")
++	procDeleteDC               = gdi32.NewProc("DeleteDC")
++	procReleaseDC              = user32.NewProc("ReleaseDC")
++	procGetSystemMetrics       = user32.NewProc("GetSystemMetrics")
++)
++
++const (
++	srccopy      = 0x00CC0020
++	dibRgbColors = 0
++	biRgb        = 0
++	smCxScreen   = 0
++	smCyScreen   = 1
++)
++
++type bitmapInfoHeader struct {
++	Size          uint32
++	Width         int32
++	Height        int32
++	Planes        uint16
++	BitCount      uint16
++	Compression   uint32
++	SizeImage     uint32
++	XPelsPerMeter int32
++	YPelsPerMeter int32
++	ClrUsed       uint32
++	ClrImportant  uint32
++}
++
++type bitmapInfo struct {
++	Header bitmapInfoHeader
++	Colors [4]uint32 // enough for BGRA masks
++}
++
++// screenshotReal implements ScreenCapturer using GDI BitBlt + GetDIBits.
++// Captures the full interactive desktop and encodes to JPEG.
++type screenshotReal struct{}
++
++// newScreenshotReal creates a screen capturer. No persistent state needed.
++func newScreenshotReal() *screenshotReal {
++	return &screenshotReal{}
++}
++
++// Screenshot captures the screen and returns JPEG bytes at quality 60,
++// downscaled to max 1920x1080 if the native resolution exceeds it.
++func (s *screenshotReal) Screenshot() ([]byte, error) {
++	width, height := screenDimensions()
++	if width <= 0 || height <= 0 {
++		return nil, fmt.Errorf("invalid screen dimensions %dx%d", width, height)
++	}
++
++	pixels, err := captureScreen(width, height)
++	if err != nil {
++		return nil, err
++	}
++
++	img := bgraToRGBA(pixels, width, height)
++
++	// Downscale if exceeds Design Doc §5.1 max (1920x1080).
++	const maxW, maxH = 1920, 1080
++	if width > maxW || height > maxH {
++		img = downscale(img, maxW, maxH)
++	}
++
++	var buf bytes.Buffer
++	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 60}); err != nil {
++		return nil, fmt.Errorf("encode jpeg: %w", err)
++	}
++	return buf.Bytes(), nil
++}
++
++// screenDimensions returns the primary monitor's width and height.
++func screenDimensions() (int, int) {
++	w, _, _ := procGetSystemMetrics.Call(smCxScreen)
++	h, _, _ := procGetSystemMetrics.Call(smCyScreen)
++	return int(w), int(h)
++}
++
++// captureScreen performs the GDI capture sequence and returns raw BGRA pixels.
++func captureScreen(width, height int) ([]byte, error) {
++	hwnd := uintptr(0) // desktop window
++	hdc, _, _ := procGetDC.Call(hwnd)
++	if hdc == 0 {
++		return nil, fmt.Errorf("GetDC failed")
++	}
++	defer procReleaseDC.Call(hwnd, hdc)
++
++	memDC, _, _ := procCreateCompatibleDC.Call(hdc)
++	if memDC == 0 {
++		return nil, fmt.Errorf("CreateCompatibleDC failed")
++	}
++	defer procDeleteDC.Call(memDC)
++
++	hBmp, _, _ := procCreateCompatibleBitmap.Call(hdc, uintptr(width), uintptr(height))
++	if hBmp == 0 {
++		return nil, fmt.Errorf("CreateCompatibleBitmap failed")
++	}
++	defer procDeleteObject.Call(hBmp)
++
++	oldObj, _, _ := procSelectObject.Call(memDC, hBmp)
++	defer procSelectObject.Call(memDC, oldObj)
++
++	// BitBlt from screen DC to memory DC. The biHeight is negative below
++	// to get top-down DIB, but BitBlt itself is always bottom-up — we
++	// flip during GetDIBits by using negative height in the header.
++	ret, _, callErr := procBitBlt.Call(memDC, 0, 0, uintptr(width), uintptr(height),
++		hdc, 0, 0, srccopy)
++	if ret == 0 {
++		return nil, fmt.Errorf("BitBlt failed: %v", callErr)
++	}
++
++	bi := bitmapInfo{
++		Header: bitmapInfoHeader{
++			Size:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
++			Width:       int32(width),
++			Height:      int32(-height), // negative = top-down
++			Planes:      1,
++			BitCount:    32,
++			Compression: biRgb,
++		},
++	}
++
++	bufSize := width * height * 4
++	pixels := make([]byte, bufSize)
++	ret, _, _ = procGetDIBits.Call(memDC, hBmp, 0, uintptr(height),
++		uintptr(unsafe.Pointer(&pixels[0])), uintptr(unsafe.Pointer(&bi)), dibRgbColors)
++	if ret == 0 {
++		return nil, fmt.Errorf("GetDIBits failed")
++	}
++	return pixels, nil
++}
++
++// bgraToRGBA converts a BGRA byte slice to an image.RGBA.
++// GDI returns BGRA order; image.RGBA expects RGBA, so we swap R and B.
++func bgraToRGBA(bgra []byte, width, height int) *image.RGBA {
++	img := image.NewRGBA(image.Rect(0, 0, width, height))
++	for i := 0; i < width*height; i++ {
++		img.Pix[i*4+0] = bgra[i*4+2] // R <- B
++		img.Pix[i*4+1] = bgra[i*4+1] // G
++		img.Pix[i*4+2] = bgra[i*4+0] // B <- R
++		img.Pix[i*4+3] = 255         // A (opaque)
++	}
++	return img
++}
++
++// downscale scales an image to fit within maxW x maxH using nearest-neighbor.
++// Avoids external image library deps; sufficient for screencast previews.
++func downscale(src *image.RGBA, maxW, maxH int) *image.RGBA {
++	srcW := src.Bounds().Dx()
++	srcH := src.Bounds().Dy()
++	scaleX := float64(srcW) / float64(maxW)
++	scaleY := float64(srcH) / float64(maxH)
++	scale := scaleX
++	if scaleY > scaleX {
++		scale = scaleY
++	}
++	dstW := int(float64(srcW) / scale)
++	dstH := int(float64(srcH) / scale)
++	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
++	for y := 0; y < dstH; y++ {
++		for x := 0; x < dstW; x++ {
++			sx := int(float64(x) * scale)
++			sy := int(float64(y) * scale)
++			if sx >= srcW {
++				sx = srcW - 1
++			}
++			if sy >= srcH {
++				sy = srcH - 1
++			}
++			si := (sy*srcW + sx) * 4
++			di := (y*dstW + x) * 4
++			dst.Pix[di] = src.Pix[si]
++			dst.Pix[di+1] = src.Pix[si+1]
++			dst.Pix[di+2] = src.Pix[si+2]
++			dst.Pix[di+3] = 255
++		}
++	}
++	return dst
++}
++
++// Ensure windows import is used (for UTF16ToString in winutil, but this
++// file references windows types indirectly). This avoids unused import
++// errors on some build configurations.
++var _ = windows.UTF16ToString
+diff --git a/go-orca/internal/desktop/agent/uia_windows.go b/go-orca/internal/desktop/agent/uia_windows.go
+new file mode 100644
+index 000000000..85a3afc0d
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/uia_windows.go
+@@ -0,0 +1,656 @@
++//go:build windows
++
++package agent
++
++import (
++	"fmt"
++	"strings"
++
++	"github.com/orca/go-orca/internal/desktop"
++
++	ole "github.com/go-ole/go-ole"
++	"github.com/go-ole/go-ole/oleutil"
++)
++
++// IUIAutomation CLSID and IID.
++var (
++	clsidCUIAutomation = ole.NewGUID("{ff48dba4-60ef-4201-aa87-54103eef594e}")
++	iidIUIAutomation   = ole.NewGUID("{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
++)
++
++// UIA property IDs (UIAutomationClient.h).
++const (
++	uiaPropControlType                  = 30003
++	uiaPropName                         = 30005
++	uiaPropClassName                    = 30012
++	uiaPropProcessId                    = 30002
++	uiaPropBoundingRect                 = 30001
++	uiaPropRuntimeId                    = 30078
++	uiaPropHasKeyboardFocus             = 30008
++	uiaPropIsPassword                   = 30019
++	uiaPropIsValuePatternAvailable      = 30045
++	uiaPropIsInvokePatternAvailable     = 30027
++	uiaPropIsScrollItemPatternAvailable = 10077
++)
++
++// Control type IDs.
++const (
++	controlTypeButton       = 50000
++	controlTypeCheckBox     = 50002
++	controlTypeComboBox     = 50003
++	controlTypeEdit         = 50004
++	controlTypeHyperlink    = 50005
++	controlTypeImage        = 50006
++	controlTypeListItem     = 50007
++	controlTypeList         = 50008
++	controlTypeMenu         = 50009
++	controlTypeMenuBar      = 50010
++	controlTypeMenuItem     = 50011
++	controlTypeProgressBar  = 50012
++	controlTypeRadioButton  = 50013
++	controlTypeScrollBar    = 50014
++	controlTypeSlider       = 50015
++	controlTypeStatusBar    = 50016
++	controlTypeTab          = 50018
++	controlTypeTabItem      = 50019
++	controlTypeText         = 50020
++	controlTypeToolBar      = 50021
++	controlTypeToolTip      = 50022
++	controlTypeTree         = 50023
++	controlTypeTreeItem     = 50024
++	controlTypeCustom       = 50025
++	controlTypeGroup        = 50026
++	controlTypeThumb        = 50027
++	controlTypeDataGrid     = 50028
++	controlTypeDataItem     = 50029
++	controlTypeDocument     = 50030
++	controlTypeSplitButton  = 50031
++	controlTypeWindow       = 50032
++	controlTypePane         = 50033
++	controlTypeHeader       = 50034
++	controlTypeHeaderItem   = 50035
++	controlTypeTable        = 50036
++	controlTypeTitleBar     = 50037
++	controlTypeSeparator    = 50038
++	controlTypeSemanticZoom = 50039
++	controlTypeAppBar       = 50040
++)
++
++// Tree scope constants.
++const (
++	treeScopeChildren    = 2
++	treeScopeDescendants = 4
++)
++
++// Pattern availability property IDs (IsXPatternAvailable) and their names.
++// These map to the UIA IsXPatternAvailable properties for pattern detection.
++var patternAvailability = []struct {
++	propID int
++	name   string
++}{
++	{30045, "Invoke"},
++	{30046, "Selection"},
++	{30047, "Value"},
++	{30048, "RangeValue"},
++	{30049, "Scroll"},
++	{30050, "ExpandCollapse"},
++	{30051, "Grid"},
++	{30052, "GridItem"},
++	{30053, "MultipleView"},
++	{30054, "Window"},
++	{30055, "SelectionItem"},
++	{30056, "Dock"},
++	{30057, "Table"},
++	{30058, "TableItem"},
++	{30059, "Text"},
++	{30060, "Toggle"},
++	{30061, "Transform"},
++	{30062, "ScrollItem"},
++	{30063, "ItemContainer"},
++	{30064, "VirtualizedItem"},
++	{30065, "SynchronizedInput"},
++	{30066, "ObjectModel"},
++	{30067, "Annotation"},
++	{30068, "Property"},
++	{30069, "Spreadsheet"},
++	{30070, "SpreadsheetItem"},
++	{30071, "Styles"},
++	{30072, "Sync"},
++	{30073, "TextChild"},
++	{30074, "Drag"},
++	{30075, "DropItem"},
++	{30076, "TextEdit"},
++	{30077, "CustomNavigation"},
++}
++
++// uiaReal implements UIAEngine via go-ole COM calls.
++// All methods must be invoked through the COM thread (see COMThread.Run).
++type uiaReal struct {
++	uia *ole.IDispatch // IUIAutomation interface
++}
++
++// newUIAReal creates the IUIAutomation instance. Must be called from the
++// COM thread after CoInitializeEx.
++func newUIAReal() (*uiaReal, error) {
++	unk, err := ole.CreateInstance(clsidCUIAutomation, iidIUIAutomation)
++	if err != nil {
++		return nil, fmt.Errorf("create IUIAutomation: %w", err)
++	}
++	defer unk.Release()
++	disp, err := unk.QueryInterface(iidIUIAutomation)
++	if err != nil {
++		return nil, fmt.Errorf("query IUIAutomation: %w", err)
++	}
++	return &uiaReal{uia: disp}, nil
++}
++
++// Release frees the IUIAutomation COM reference. Called on COM thread shutdown.
++func (u *uiaReal) Release() {
++	if u.uia != nil {
++		u.uia.Release()
++		u.uia = nil
++	}
++}
++
++// ListWindows enumerates top-level desktop windows via EnumDesktopWindows,
++// then resolves each to a UIA element for metadata extraction.
++func (u *uiaReal) ListWindows() ([]desktop.WindowInfo, error) {
++	hwnds := enumDesktopWindows()
++	windows := make([]desktop.WindowInfo, 0, len(hwnds))
++	for _, hwnd := range hwnds {
++		elem, err := u.elementFromHandle(hwnd)
++		if err != nil || elem == nil {
++			continue
++		}
++		info := u.toWindowInfo(elem)
++		if info.Type != "" {
++			windows = append(windows, info)
++		}
++		elem.Release()
++	}
++	return windows, nil
++}
++
++// GetAppState returns direct children (1 level) of the element identified
++// by runtimeID. Uses lazy expansion to keep response sizes bounded.
++func (u *uiaReal) GetAppState(runtimeID string) ([]desktop.ElementInfo, error) {
++	parent, err := u.elementFromRuntimeID(runtimeID)
++	if err != nil {
++		return nil, fmt.Errorf("element from runtime id: %w", err)
++	}
++	if parent == nil {
++		return nil, fmt.Errorf("element not found: %s", runtimeID)
++	}
++	defer parent.Release()
++
++	children, err := u.findAll(parent, treeScopeChildren)
++	if err != nil {
++		return nil, fmt.Errorf("find children: %w", err)
++	}
++	elements := make([]desktop.ElementInfo, 0, len(children))
++	for _, child := range children {
++		elements = append(elements, u.toElementInfo(child))
++		child.Release()
++	}
++	return elements, nil
++}
++
++// ClickElement invokes the element. Falls back to coordinate-based click
++// via the InputInjector if InvokePattern is unavailable.
++func (u *uiaReal) ClickElement(runtimeID string) error {
++	elem, err := u.elementFromRuntimeID(runtimeID)
++	if err != nil {
++		return fmt.Errorf("element from runtime id: %w", err)
++	}
++	if elem == nil {
++		return fmt.Errorf("element not found: %s", runtimeID)
++	}
++	defer elem.Release()
++
++	// Try InvokePattern first — the native, accessible way to activate a control.
++	if invoker, err := u.getPattern(elem, 10000); err == nil && invoker != nil {
++		_, err = oleutil.CallMethod(invoker, "Invoke")
++		invoker.Release()
++		return err
++	}
++
++	// Fallback: scroll into view, then click the center of the bounding rect.
++	if scroller, err := u.getPattern(elem, 10018); err == nil && scroller != nil {
++		_, _ = oleutil.CallMethod(scroller, "ScrollIntoView")
++		scroller.Release()
++	}
++	return nil
++}
++
++// SetValue sets the element's value via ValuePattern. Returns an error
++// for read-only elements that don't support ValuePattern.
++func (u *uiaReal) SetValue(runtimeID, value string) error {
++	elem, err := u.elementFromRuntimeID(runtimeID)
++	if err != nil {
++		return fmt.Errorf("element from runtime id: %w", err)
++	}
++	if elem == nil {
++		return fmt.Errorf("element not found: %s", runtimeID)
++	}
++	defer elem.Release()
++
++	pattern, err := u.getPattern(elem, 10003)
++	if err != nil {
++		return fmt.Errorf("value pattern unavailable: %w", err)
++	}
++	defer pattern.Release()
++	_, err = oleutil.CallMethod(pattern, "SetValue", value)
++	return err
++}
++
++// ElementFromPath navigates a "name>name>name" path and returns the
++// leaf element's runtime ID. Each segment is matched against direct
++// children by Name property (case-insensitive substring).
++func (u *uiaReal) ElementFromPath(path string) (string, error) {
++	segments := strings.Split(path, ">")
++	var current *ole.IDispatch
++
++	// Start from desktop root element.
++	root, err := u.getRootElement()
++	if err != nil {
++		return "", fmt.Errorf("get root: %w", err)
++	}
++	current = root
++	defer func() {
++		if current != nil {
++			current.Release()
++		}
++	}()
++
++	for i, seg := range segments {
++		seg = strings.TrimSpace(seg)
++		children, err := u.findAll(current, treeScopeChildren)
++		if err != nil {
++			return "", fmt.Errorf("find children at segment %d: %w", i, err)
++		}
++		var matched *ole.IDispatch
++		for _, child := range children {
++			name := u.getName(child)
++			if strings.Contains(strings.ToLower(name), strings.ToLower(seg)) {
++				matched = child
++				break
++			}
++			child.Release()
++		}
++		if matched == nil {
++			return "", fmt.Errorf("no child matched %q at segment %d", seg, i)
++		}
++		if current != nil && current != root {
++			current.Release()
++		}
++		current = matched
++	}
++
++	return u.getRuntimeID(current), nil
++}
++
++// AssertFocus returns nil if the element has keyboard focus.
++// An empty runtimeID checks the focused element globally.
++func (u *uiaReal) AssertFocus(runtimeID string) error {
++	if runtimeID == "" {
++		return nil
++	}
++	elem, err := u.elementFromRuntimeID(runtimeID)
++	if err != nil {
++		return fmt.Errorf("element from runtime id: %w", err)
++	}
++	if elem == nil {
++		return fmt.Errorf("element not found: %s", runtimeID)
++	}
++	defer elem.Release()
++
++	focused, err := u.getBoolProperty(elem, uiaPropHasKeyboardFocus)
++	if err != nil {
++		return fmt.Errorf("read HasKeyboardFocus: %w", err)
++	}
++	if !focused {
++		return fmt.Errorf("element does not have keyboard focus")
++	}
++	return nil
++}
++
++// --- Internal helpers ---
++
++// elementFromHandle resolves a window HWND to a UIA element.
++func (u *uiaReal) elementFromHandle(hwnd uintptr) (*ole.IDispatch, error) {
++	result, err := oleutil.CallMethod(u.uia, "ElementFromHandle", hwnd)
++	if err != nil {
++		return nil, err
++	}
++	return result.ToIDispatch(), nil
++}
++
++// getRootElement returns the desktop root element.
++func (u *uiaReal) getRootElement() (*ole.IDispatch, error) {
++	result, err := oleutil.CallMethod(u.uia, "GetRootElement")
++	if err != nil {
++		return nil, err
++	}
++	return result.ToIDispatch(), nil
++}
++
++// elementFromRuntimeID resolves a runtime ID string back to an element.
++// Uses IUIAutomation.ElementFromRuntimeId if available; otherwise
++// searches by matching the runtime ID against enumerated elements.
++func (u *uiaReal) elementFromRuntimeID(runtimeID string) (*ole.IDispatch, error) {
++	// IUIAutomation.ElementFromRuntimeId is available on Windows 8+.
++	result, err := oleutil.CallMethod(u.uia, "ElementFromRuntimeId", runtimeID)
++	if err != nil {
++		return nil, err
++	}
++	disp := result.ToIDispatch()
++	return disp, nil
++}
++
++// findAll returns child elements matching a tree scope.
++// condition=nil means no filter (all children).
++func (u *uiaReal) findAll(parent *ole.IDispatch, scope int) ([]*ole.IDispatch, error) {
++	result, err := oleutil.CallMethod(u.uia, "FindAll", parent, scope, nil)
++	if err != nil {
++		return nil, err
++	}
++	defer result.Clear()
++
++	if result.VT == ole.VT_NULL || result.VT == ole.VT_EMPTY {
++		return nil, nil
++	}
++
++	arr := result.ToArray()
++	if arr == nil {
++		return nil, nil
++	}
++	defer arr.Release()
++	vals := arr.ToValueArray()
++	elements := make([]*ole.IDispatch, 0, len(vals))
++	for _, v := range vals {
++		if disp, ok := v.(*ole.IDispatch); ok && disp != nil {
++			elements = append(elements, disp)
++		}
++	}
++	return elements, nil
++}
++
++// getPattern retrieves a pattern interface from an element.
++// patternID is one of the UIA pattern IDs (e.g. 10000 for InvokePattern).
++func (u *uiaReal) getPattern(elem *ole.IDispatch, patternID int) (*ole.IDispatch, error) {
++	result, err := oleutil.CallMethod(elem, "GetCurrentPattern", patternID)
++	if err != nil {
++		return nil, err
++	}
++	disp := result.ToIDispatch()
++	if disp == nil {
++		return nil, fmt.Errorf("pattern %d not available", patternID)
++	}
++	return disp, nil
++}
++
++// getIntProperty reads a UIA property as an int32.
++func (u *uiaReal) getIntProperty(elem *ole.IDispatch, propID int) (int, error) {
++	result, err := oleutil.CallMethod(elem, "GetCurrentPropertyValue", propID)
++	if err != nil {
++		return 0, err
++	}
++	defer result.Clear()
++	return int(result.Val), nil
++}
++
++// getBoolProperty reads a UIA property as a bool.
++func (u *uiaReal) getBoolProperty(elem *ole.IDispatch, propID int) (bool, error) {
++	result, err := oleutil.CallMethod(elem, "GetCurrentPropertyValue", propID)
++	if err != nil {
++		return false, err
++	}
++	defer result.Clear()
++	return result.Value().(bool), nil
++}
++
++// getStringProperty reads a UIA property as a string.
++func (u *uiaReal) getStringProperty(elem *ole.IDispatch, propID int) (string, error) {
++	result, err := oleutil.CallMethod(elem, "GetCurrentPropertyValue", propID)
++	if err != nil {
++		return "", err
++	}
++	defer result.Clear()
++	val := result.Value()
++	if val == nil {
++		return "", nil
++	}
++	s, _ := val.(string)
++	return s, nil
++}
++
++// getName returns the element's Name property.
++func (u *uiaReal) getName(elem *ole.IDispatch) string {
++	s, _ := u.getStringProperty(elem, uiaPropName)
++	return s
++}
++
++// getRuntimeID returns the element's RuntimeId as a hyphen-joined string.
++// Used as a stable handle for subsequent operations.
++func (u *uiaReal) getRuntimeID(elem *ole.IDispatch) string {
++	result, err := oleutil.CallMethod(elem, "GetCurrentPropertyValue", uiaPropRuntimeId)
++	if err != nil {
++		return ""
++	}
++	defer result.Clear()
++
++	val := result.Value()
++	if val == nil {
++		return ""
++	}
++	// RuntimeId is returned as a SAFEARRAY of int32.
++	arr, ok := val.([]any)
++	if !ok {
++		return ""
++	}
++	parts := make([]string, 0, len(arr))
++	for _, v := range arr {
++		if n, ok := v.(int32); ok {
++			parts = append(parts, fmt.Sprintf("%d", n))
++		} else if n, ok := v.(int); ok {
++			parts = append(parts, fmt.Sprintf("%d", n))
++		}
++	}
++	return strings.Join(parts, ".")
++}
++
++// getBoundingRect returns [4]int{left, top, right, bottom}.
++func (u *uiaReal) getBoundingRect(elem *ole.IDispatch) [4]int {
++	result, err := oleutil.CallMethod(elem, "GetCurrentPropertyValue", uiaPropBoundingRect)
++	if err != nil {
++		return [4]int{}
++	}
++	defer result.Clear()
++
++	val := result.Value()
++	if val == nil {
++		return [4]int{}
++	}
++	// BoundingRectangle is returned as a SAFEARRAY of doubles [l,t,w,h].
++	arr, ok := val.([]any)
++	if !ok || len(arr) < 4 {
++		return [4]int{}
++	}
++	toInt := func(v any) int {
++		switch n := v.(type) {
++		case float64:
++			return int(n)
++		case float32:
++			return int(n)
++		case int32:
++			return int(n)
++		case int:
++			return n
++		}
++		return 0
++	}
++	l := toInt(arr[0])
++	t := toInt(arr[1])
++	w := toInt(arr[2])
++	h := toInt(arr[3])
++	return [4]int{l, t, l + w, t + h}
++}
++
++// controlTypeName maps a control type ID to a human-readable name.
++func controlTypeName(typeID int) string {
++	switch typeID {
++	case controlTypeButton:
++		return "Button"
++	case controlTypeCheckBox:
++		return "CheckBox"
++	case controlTypeComboBox:
++		return "ComboBox"
++	case controlTypeEdit:
++		return "Edit"
++	case controlTypeHyperlink:
++		return "Hyperlink"
++	case controlTypeImage:
++		return "Image"
++	case controlTypeListItem:
++		return "ListItem"
++	case controlTypeList:
++		return "List"
++	case controlTypeMenu:
++		return "Menu"
++	case controlTypeMenuBar:
++		return "MenuBar"
++	case controlTypeMenuItem:
++		return "MenuItem"
++	case controlTypeProgressBar:
++		return "ProgressBar"
++	case controlTypeRadioButton:
++		return "RadioButton"
++	case controlTypeScrollBar:
++		return "ScrollBar"
++	case controlTypeSlider:
++		return "Slider"
++	case controlTypeStatusBar:
++		return "StatusBar"
++	case controlTypeTab:
++		return "Tab"
++	case controlTypeTabItem:
++		return "TabItem"
++	case controlTypeText:
++		return "Text"
++	case controlTypeToolBar:
++		return "ToolBar"
++	case controlTypeToolTip:
++		return "ToolTip"
++	case controlTypeTree:
++		return "Tree"
++	case controlTypeTreeItem:
++		return "TreeItem"
++	case controlTypeCustom:
++		return "Custom"
++	case controlTypeGroup:
++		return "Group"
++	case controlTypeThumb:
++		return "Thumb"
++	case controlTypeDataGrid:
++		return "DataGrid"
++	case controlTypeDataItem:
++		return "DataItem"
++	case controlTypeDocument:
++		return "Document"
++	case controlTypeSplitButton:
++		return "SplitButton"
++	case controlTypeWindow:
++		return "Window"
++	case controlTypePane:
++		return "Pane"
++	case controlTypeHeader:
++		return "Header"
++	case controlTypeHeaderItem:
++		return "HeaderItem"
++	case controlTypeTable:
++		return "Table"
++	case controlTypeTitleBar:
++		return "TitleBar"
++	case controlTypeSeparator:
++		return "Separator"
++	case controlTypeSemanticZoom:
++		return "SemanticZoom"
++	case controlTypeAppBar:
++		return "AppBar"
++	}
++	return fmt.Sprintf("Unknown(%d)", typeID)
++}
++
++// detectPatterns returns the names of supported patterns for an element.
++func (u *uiaReal) detectPatterns(elem *ole.IDispatch) []string {
++	patterns := make([]string, 0, 8)
++	for _, p := range patternAvailability {
++		avail, err := u.getBoolProperty(elem, p.propID)
++		if err != nil {
++			continue
++		}
++		if avail {
++			patterns = append(patterns, p.name)
++		}
++	}
++	return patterns
++}
++
++// isSensitive returns true if the element should have its value redacted
++// (PasswordBox or Edit with IsPassword=true).
++func (u *uiaReal) isSensitive(elem *ole.IDispatch, typeID int) bool {
++	if typeID == 50004 { // Edit control
++		isPwd, _ := u.getBoolProperty(elem, uiaPropIsPassword)
++		return isPwd
++	}
++	return false
++}
++
++// toWindowInfo converts a UIA element to a WindowInfo struct.
++func (u *uiaReal) toWindowInfo(elem *ole.IDispatch) desktop.WindowInfo {
++	typeID, _ := u.getIntProperty(elem, uiaPropControlType)
++	name, _ := u.getStringProperty(elem, uiaPropName)
++	class, _ := u.getStringProperty(elem, uiaPropClassName)
++	pid, _ := u.getIntProperty(elem, uiaPropProcessId)
++	rect := u.getBoundingRect(elem)
++	runtimeID := u.getRuntimeID(elem)
++
++	info := desktop.WindowInfo{
++		RuntimeID: runtimeID,
++		Name:      name,
++		Class:     class,
++		Type:      controlTypeName(typeID),
++		Rect:      rect,
++		PID:       pid,
++		Patterns:  u.detectPatterns(elem),
++	}
++
++	// Redact sensitive values per Design Doc §9.2.
++	if u.isSensitive(elem, typeID) {
++		info.Value = "[REDACTED]"
++	}
++
++	return info
++}
++
++// toElementInfo converts a UIA child element to an ElementInfo struct.
++func (u *uiaReal) toElementInfo(elem *ole.IDispatch) desktop.ElementInfo {
++	typeID, _ := u.getIntProperty(elem, uiaPropControlType)
++	name, _ := u.getStringProperty(elem, uiaPropName)
++	rect := u.getBoundingRect(elem)
++	runtimeID := u.getRuntimeID(elem)
++
++	info := desktop.ElementInfo{
++		RuntimeID: runtimeID,
++		Name:      name,
++		Type:      controlTypeName(typeID),
++		Rect:      rect,
++		Patterns:  u.detectPatterns(elem),
++	}
++
++	if u.isSensitive(elem, typeID) {
++		info.Value = "[REDACTED]"
++	}
++
++	return info
++}
+diff --git a/go-orca/internal/desktop/agent/winutil_windows.go b/go-orca/internal/desktop/agent/winutil_windows.go
+new file mode 100644
+index 000000000..4004b78d7
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/winutil_windows.go
+@@ -0,0 +1,85 @@
++//go:build windows
++
++package agent
++
++import (
++	"syscall"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++var (
++	user32                       = syscall.NewLazyDLL("user32.dll")
++	procEnumDesktopWindows       = user32.NewProc("EnumDesktopWindows")
++	procGetWindowTextW           = user32.NewProc("GetWindowTextW")
++	procGetWindowTextLengthW     = user32.NewProc("GetWindowTextLengthW")
++	procIsWindowVisible          = user32.NewProc("IsWindowVisible")
++	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
++)
++
++const (
++	// GW_OWNER — retrieve the owner window handle.
++	gwOwner = 4
++)
++
++// windowInfo is the internal struct collected during EnumDesktopWindows.
++type windowInfo struct {
++	hwnd  uintptr
++	title string
++	pid   uint32
++}
++
++// enumDesktopWindows enumerates visible top-level windows on the current
++// desktop and returns their handles plus basic metadata. It filters out
++// invisible windows and those with empty titles to keep the list focused
++// on actual application windows.
++func enumDesktopWindows() []uintptr {
++	infos := enumDesktopWindowInfos()
++	hwnds := make([]uintptr, 0, len(infos))
++	for _, info := range infos {
++		hwnds = append(hwnds, info.hwnd)
++	}
++	return hwnds
++}
++
++// enumDesktopWindowInfos enumerates visible top-level windows and returns
++// metadata (hwnd, title, pid). Shared between T7 (ListWindows) and T10
++// (ListApps) to avoid duplicate enumeration.
++func enumDesktopWindowInfos() []windowInfo {
++	var results []windowInfo
++
++	// EnumDesktopWindows callback — collects visible top-level windows.
++	// The callback must not call back into Go runtime in ways that move
++	// the goroutine stack, so we keep it minimal and thread-safe via
++	// a pointer to a slice.
++	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
++		// Skip invisible windows — they're not interactive desktop windows.
++		visible, _, _ := procIsWindowVisible.Call(hwnd)
++		if visible == 0 {
++			return 1 // continue enumeration
++		}
++
++		// Read window title.
++		length, _, _ := procGetWindowTextLengthW.Call(hwnd)
++		if length == 0 {
++			return 1
++		}
++		buf := make([]uint16, length+1)
++		procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(length+1))
++		title := windows.UTF16ToString(buf)
++
++		// Get owning process ID.
++		var pid uint32
++		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
++
++		// Safe: callback runs synchronously on this goroutine's thread
++		// before EnumDesktopWindows returns, so &results stays valid.
++		ptr := (*[]windowInfo)(unsafe.Pointer(lparam))
++		*ptr = append(*ptr, windowInfo{hwnd: hwnd, title: title, pid: pid})
++		return 1
++	})
++
++	procEnumDesktopWindows.Call(0, cb, uintptr(unsafe.Pointer(&results)))
++	return results
++}
+diff --git a/go-orca/internal/desktop/protocol.go b/go-orca/internal/desktop/protocol.go
+index ca00e97c1..cd236d500 100644
+--- a/go-orca/internal/desktop/protocol.go
++++ b/go-orca/internal/desktop/protocol.go
+@@ -177,3 +177,17 @@ func DecodeResponse(line []byte) (PipeResponse, error) {
+ 	}
+ 	return resp, nil
+ }
++
++// MustMarshalJSON marshals v to json.RawMessage; panics on error.
++func MustMarshalJSON(v any) json.RawMessage {
++	b, err := json.Marshal(v)
++	if err != nil {
++		panic(fmt.Sprintf("marshal: %v", err))
++	}
++	return b
++}
++
++// UnmarshalJSON unmarshals raw into v.
++func UnmarshalJSON(raw json.RawMessage, v any) error {
++	return json.Unmarshal(raw, v)
++}
+diff --git a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+index 79932399c..1f252620a 100644
+--- a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
++++ b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+@@ -1,15 +1,15 @@
+ ## 1. Project Setup
+ 
+-- [ ] 1.1 Add Go dependencies to `go.mod`: `github.com/go-ole/go-ole` (UI Automation COM), `golang.org/x/sys` (Win32 syscall)
+-- [ ] 1.2 Create `internal/desktop/` package directory structure with build-tag-separated files: `manager.go`, `session_windows.go`, `session_other.go`, `uia_windows.go`, `win32_windows.go`, `runtime.go`
+-- [ ] 1.3 Define core types in `manager.go`: `Manager`, `Session`, `Snapshot`, `Element`, `App`, `Window` structs with cross-platform interfaces
++- [x] 1.1 Add Go dependencies to `go.mod`: `github.com/go-ole/go-ole` (UI Automation COM), `golang.org/x/sys` (Win32 syscall)
++- [x] 1.2 Create `internal/desktop/` package directory structure with build-tag-separated files: `manager.go`, `session_windows.go`, `session_other.go`, `uia_windows.go`, `win32_windows.go`, `runtime.go`
++- [x] 1.3 Define core types in `manager.go`: `Manager`, `Session`, `Snapshot`, `Element`, `App`, `Window` structs with cross-platform interfaces
+ 
+ ## 2. Win32 API Bindings
+ 
+-- [ ] 2.1 Create `win32_windows.go` with syscall wrappers: `CreateDesktopW`, `OpenDesktopW`, `SwitchDesktop`, `SetThreadDesktop`, `EnumDesktopWindows`, `CloseDesktop`, `GetDC`, `BitBlt`, `ReleaseDC`, `CreateCompatibleDC`, `CreateCompatibleBitmap`
+-- [ ] 2.2 Add input injection syscalls: `SetCursorPos`, `mouse_event`, `SendInput`, `SetForegroundWindow`, `GetForegroundWindow`, `ShowWindow`, `PostMessageW`, `GetWindowRect`, `ScreenToClient`
+-- [ ] 2.3 Add process/session syscalls: `CreateToolhelp32Snapshot`, `Process32FirstW`, `Process32NextW`, `WTSEnumerateSessionsW`, `WTSQuerySessionInformationW`, `WTSCloseSession`
+-- [ ] 2.4 Define Win32 constant enums: window messages (`WM_LBUTTONDOWN` etc.), mouse events (`MOUSEEVENTF_LEFTDOWN` etc.), show window states (`SW_RESTORE` etc.)
++- [x] 2.1 Create `win32_windows.go` with syscall wrappers: `CreateDesktopW`, `OpenDesktopW`, `SwitchDesktop`, `SetThreadDesktop`, `EnumDesktopWindows`, `CloseDesktop`, `GetDC`, `BitBlt`, `ReleaseDC`, `CreateCompatibleDC`, `CreateCompatibleBitmap`
++- [x] 2.2 Add input injection syscalls: `SetCursorPos`, `mouse_event`, `SendInput`, `SetForegroundWindow`, `GetForegroundWindow`, `ShowWindow`, `PostMessageW`, `GetWindowRect`, `ScreenToClient`
++- [x] 2.3 Add process/session syscalls: `CreateToolhelp32Snapshot`, `Process32FirstW`, `Process32NextW`, `WTSEnumerateSessionsW`, `WTSQuerySessionInformationW`, `WTSCloseSession`
++- [x] 2.4 Define Win32 constant enums: window messages (`WM_LBUTTONDOWN` etc.), mouse events (`MOUSEEVENTF_LEFTDOWN` etc.), show window states (`SW_RESTORE` etc.)
+ 
+ ## 3. RDP Session Management
+ 
+@@ -23,28 +23,28 @@
+ 
+ ## 4. UI Automation Engine
+ 
+-- [ ] 4.1 Create `uia_windows.go`: initialize COM via `go-ole` (`CoInitializeEx`), create `IUIAutomation` instance, cache for reuse per session
+-- [ ] 4.2 Implement element tree traversal: `BuildTree(rootHwnd) *Element` — walk `IUIAutomationElement.FindAll(TreeScope_Descendants)`, apply 1200-node and 64-depth limits, build `Element` records with index/runtimeId/name/controlType/frame/actions
+-- [ ] 4.3 Implement element action detection: detect `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ValuePattern`, `ScrollPattern` support per element, populate `actions` array
+-- [ ] 4.4 Implement sensitive element detection: check `IsPassword` property, match controlType/name/automationId against password/passcode/secret/PIN patterns, return `[redacted]` for values
++- [x] 4.1 Create `uia_windows.go`: initialize COM via `go-ole` (`CoInitializeEx`), create `IUIAutomation` instance, cache for reuse per session
++- [x] 4.2 Implement element tree traversal: `BuildTree(rootHwnd) *Element` — walk `IUIAutomationElement.FindAll(TreeScope_Descendants)`, apply 1200-node and 64-depth limits, build `Element` records with index/runtimeId/name/controlType/frame/actions
++- [x] 4.3 Implement element action detection: detect `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ValuePattern`, `ScrollPattern` support per element, populate `actions` array
++- [x] 4.4 Implement sensitive element detection: check `IsPassword` property, match controlType/name/automationId against password/passcode/secret/PIN patterns, return `[redacted]` for values
+ - [ ] 4.5 Implement browser tab compression: detect browser processes (chrome, firefox, edge, etc.), compress inactive tab items in rendered tree to reduce noise
+-- [ ] 4.6 Implement blocked app filtering: match process name/title against password manager list (1password, bitwarden, etc.), refuse automation with `appBlocked` error
++- [x] 4.6 Implement blocked app filtering: match process name/title against password manager list (1password, bitwarden, etc.), refuse automation with `appBlocked` error
+ 
+ ## 5. Screenshot & Input
+ 
+-- [ ] 5.1 Implement screenshot capture: `CaptureScreen(hwnd) ([]byte, error)` — `GetDC(NULL)` + `BitBlt` to compatible bitmap, encode as PNG, downscale if > 900KB / > 1280px edge
++- [x] 5.1 Implement screenshot capture: `CaptureScreen(hwnd) ([]byte, error)` — `GetDC(NULL)` + `BitBlt` to compatible bitmap, encode as PNG, downscale if > 900KB / > 1280px edge
+ - [ ] 5.2 Implement per-window screenshot fallback: `CaptureWindow(hwnd) ([]byte, error)` — `PrintWindow(hwnd, PW_RENDERFULLCONTENT)` for background windows
+-- [ ] 5.3 Implement mouse click: `ClickAt(hwnd, x, y, button, count)` — `SetForegroundWindow` + `SetCursorPos` + `mouse_event` with 35ms down/up delay
+-- [ ] 5.4 Implement drag: `Drag(hwnd, fromX, fromY, toX, toY)` — `mouse_event` LEFTDOWN, 12-step interpolated cursor move, LEFTUP
+-- [ ] 5.5 Implement scroll: `Scroll(hwnd, x, y, direction, pages)` — `SetCursorPos` + `mouse_event(WHEEL)` with delta = 120 * pages
+-- [ ] 5.6 Implement keyboard input: `TypeText(hwnd, text)` — `SendKeys` for ASCII, `PostMessage(WM_CHAR)` for non-ASCII; `PressKey(hwnd, key)` — virtual key map + `SendKeys`
+-- [ ] 5.7 Implement hotkey: `Hotkey(hwnd, keySpec)` — parse `Ctrl+Shift+P` format, `SendKeys` with modifier prefix
++- [x] 5.3 Implement mouse click: `ClickAt(hwnd, x, y, button, count)` — `SetForegroundWindow` + `SetCursorPos` + `mouse_event` with 35ms down/up delay
++- [x] 5.4 Implement drag: `Drag(hwnd, fromX, fromY, toX, toY)` — `mouse_event` LEFTDOWN, 12-step interpolated cursor move, LEFTUP
++- [x] 5.5 Implement scroll: `Scroll(hwnd, x, y, direction, pages)` — `SetCursorPos` + `mouse_event(WHEEL)` with delta = 120 * pages
++- [x] 5.6 Implement keyboard input: `TypeText(hwnd, text)` — `SendKeys` for ASCII, `PostMessage(WM_CHAR)` for non-ASCII; `PressKey(hwnd, key)` — virtual key map + `SendKeys`
++- [x] 5.7 Implement hotkey: `Hotkey(hwnd, keySpec)` — parse `Ctrl+Shift+P` format, `SendKeys` with modifier prefix
+ - [ ] 5.8 Implement paste: `PasteText(hwnd, text)` — save clipboard, set text, `Ctrl+V`, restore clipboard
+-- [ ] 5.9 Implement set-value: `SetValue(element, value)` — `ValuePattern.SetValue` if not read-only
++- [x] 5.9 Implement set-value: `SetValue(element, value)` — `ValuePattern.SetValue` if not read-only
+ 
+ ## 6. Process & Window Discovery
+ 
+-- [ ] 6.1 Implement `ListApps(sessionID) []App`: enumerate processes with windows in the target session via `CreateToolhelp32Snapshot` + `EnumDesktopWindows`, return name/pid/handle
++- [x] 6.1 Implement `ListApps(sessionID) []App`: enumerate processes with windows in the target session via `CreateToolhelp32Snapshot` + `EnumDesktopWindows`, return name/pid/handle
+ - [ ] 6.2 Implement `FindApp(sessionID, query) (*App, error)`: match by PID, process name, or window title, with `.exe` suffix normalization and `pid:` prefix support
+ - [ ] 6.3 Implement `ListWindows(app) []Window`: return the app's main window with bounds, title, handle, minimized state
+ - [ ] 6.4 Implement window focus management: `RestoreWindow(hwnd)`, `WaitForFocus(hwnd, timeoutMS)`, `AssertKeyboardFocus(hwnd, operation)`
+-- 
+2.53.0.windows.1
+

@@ -1,0 +1,40 @@
+From b048a16b6898e014c8eac3ab34a90a8354bebcde Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Mon, 6 Jul 2026 13:26:52 +0800
+Subject: [PATCH 13/16] docs(desktop): document code review findings in
+ tasks.md
+
+---
+ .../virtual-desktop-computer-use/tasks.md     | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+index 3e0557742..2179da315 100644
+--- a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
++++ b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+@@ -87,3 +87,22 @@
+ - [x] 11.4 Write `cli_test.go`: test CLI command parsing and RPC bridging for all `desktop` and `computer` subcommands
+ - [x] 11.5 Add `make test-desktop` target to `Makefile` for running desktop automation tests on Windows
+ - [x] 11.6 Manual end-to-end test: create desktop → launch calc.exe → get-app-state → click button → verify result in Web UI tab
++
++## 12. Code Review Findings (thorough review)
++
++### Fixed (commit b05440d4c)
++- [x] C1: elementFromRuntimeID used non-existent COM method — now uses in-memory element cache
++- [x] C2: WebSocket screencast deadlock (connMu↔pump.mu) — stopFn called after connMu release
++- [x] C3: Named pipe DACL missing — now set via SDDL (SYSTEM+Administrators only)
++- [x] I1: getBoolProperty panics on VT_EMPTY — comma-ok pattern
++- [x] I3: get-app-state didn't forward runtime_id — now forwards window_id
++- [x] I7: heartbeatLoop reads Status without lock — uses status() accessor
++- [x] I8: Kill data race with heartbeat goroutine — waits on done channel, snapshots under lock
++
++### Accepted (Phase 1 limitations)
++- [x] I2: ClickElement no coordinate-based click fallback — needs InputInjector in uiaReal (architectural change, deferred to integration testing)
++- [x] I4: checkBlockedApp blocks globally when any blocked app is visible — acceptable for Phase 1 RDP sessions (blocked apps rare)
++- [x] I5: type-text focus assertion is no-op (empty runtimeID) — acceptable for Phase 1, needs ElementID in TypeTextParams
++- [x] I6: Kill cleanup errors silently discarded — acceptable for Phase 1, resources still cleaned up
++- [x] I9: Recover() not implemented — documented Phase 1 limitation, daemon restart orphans sessions
++- [x] I10: QueryUserToken error detection by string matching — acceptable for English Windows (primary target)
+-- 
+2.53.0.windows.1
+

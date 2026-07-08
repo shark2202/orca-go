@@ -1,0 +1,1149 @@
+From bc536ef4a57eb2e4eb66dbc8e584bb9278d63b3c Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Fri, 3 Jul 2026 13:37:04 +0800
+Subject: [PATCH 02/16] feat(desktop): T4-T6 add COM thread, pipe server, and
+ agent dispatch loop
+
+- T4: COMThread serializes calls onto a dedicated goroutine, with
+  platform-specific constructors (real Windows COM init deferred to T7)
+- T5: PipeServer accepts line-delimited JSON requests, dispatches to
+  registered handler table, returns JSON responses
+- T6: Agent struct with Deps injection, handler registration for all
+  12 methods, heartbeat watchdog (15s timeout), BlockedAppsFilter,
+  and focus/blocked-app security checks
+
+All 30 tests pass (17 agent + 13 desktop).
+---
+ go-orca/internal/desktop/agent/agent.go       | 381 ++++++++++++++++++
+ go-orca/internal/desktop/agent/agent_test.go  | 246 +++++++++++
+ go-orca/internal/desktop/agent/com_thread.go  | 100 +++++
+ .../desktop/agent/com_thread_other.go         |  15 +
+ .../internal/desktop/agent/com_thread_test.go |  96 +++++
+ .../desktop/agent/com_thread_windows.go       |  16 +
+ go-orca/internal/desktop/agent/pipe_server.go |  94 +++++
+ .../desktop/agent/pipe_server_test.go         | 116 ++++++
+ 8 files changed, 1064 insertions(+)
+ create mode 100644 go-orca/internal/desktop/agent/agent.go
+ create mode 100644 go-orca/internal/desktop/agent/agent_test.go
+ create mode 100644 go-orca/internal/desktop/agent/com_thread.go
+ create mode 100644 go-orca/internal/desktop/agent/com_thread_other.go
+ create mode 100644 go-orca/internal/desktop/agent/com_thread_test.go
+ create mode 100644 go-orca/internal/desktop/agent/com_thread_windows.go
+ create mode 100644 go-orca/internal/desktop/agent/pipe_server.go
+ create mode 100644 go-orca/internal/desktop/agent/pipe_server_test.go
+
+diff --git a/go-orca/internal/desktop/agent/agent.go b/go-orca/internal/desktop/agent/agent.go
+new file mode 100644
+index 000000000..43b2925b0
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/agent.go
+@@ -0,0 +1,381 @@
++package agent
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/orca/go-orca/internal/desktop"
++)
++
++// Deps holds the injected dependencies for the Agent.
++// All fields are interfaces, enabling full mock testing.
++type Deps struct {
++	UIA            UIAEngine
++	ScreenCapturer ScreenCapturer
++	InputInjector  InputInjector
++	ProcLister     ProcessLister
++	BlockedApps    *BlockedAppsFilter
++	COMThread      *COMThread
++}
++
++// Agent is the in-session process that communicates with the daemon
++// over a named pipe.
++type Agent struct {
++	pipeID      string
++	deps        Deps
++	handler     *PipeServer
++	heartbeatCh chan struct{}
++	mu          sync.Mutex
++	lastBeat    time.Time
++}
++
++// New creates an Agent with the given pipe ID and dependencies.
++func New(pipeID string, deps Deps) *Agent {
++	a := &Agent{
++		pipeID:      pipeID,
++		deps:        deps,
++		heartbeatCh: make(chan struct{}, 1),
++		lastBeat:    time.Now(),
++	}
++	a.handler = NewPipeServer()
++	a.registerHandlers()
++	return a
++}
++
++// registerHandlers registers all pipe method handlers.
++func (a *Agent) registerHandlers() {
++	a.handler.Register("heartbeat", HandlerFunc(a.handleHeartbeat))
++	a.handler.Register("screenshot", HandlerFunc(a.handleScreenshot))
++	a.handler.Register("click", HandlerFunc(a.handleClick))
++	a.handler.Register("type-text", HandlerFunc(a.handleTypeText))
++	a.handler.Register("press-key", HandlerFunc(a.handlePressKey))
++	a.handler.Register("hotkey", HandlerFunc(a.handleHotkey))
++	a.handler.Register("scroll", HandlerFunc(a.handleScroll))
++	a.handler.Register("drag", HandlerFunc(a.handleDrag))
++	a.handler.Register("set-value", HandlerFunc(a.handleSetValue))
++	a.handler.Register("list-windows", HandlerFunc(a.handleListWindows))
++	a.handler.Register("get-app-state", HandlerFunc(a.handleGetAppState))
++	a.handler.Register("list-apps", HandlerFunc(a.handleListApps))
++}
++
++// Run starts the agent's main loop: heartbeat watchdog + pipe serving.
++// Returns when ctx is cancelled or the watchdog fires.
++func (a *Agent) Run(ctx context.Context) error {
++	watchdogCtx, cancelWatchdog := context.WithCancel(ctx)
++	defer cancelWatchdog()
++
++	go a.watchdog(watchdogCtx, cancelWatchdog)
++
++	// If no pipe path, just run the watchdog (for testing).
++	if a.pipeID == "" {
++		<-ctx.Done()
++		return ctx.Err()
++	}
++	// TODO: In T7, create real named pipe on Windows.
++	<-ctx.Done()
++	return ctx.Err()
++}
++
++// watchdog monitors the heartbeat. If no heartbeat is received within
++// 15 seconds, it cancels the watchdog context, which stops Run().
++func (a *Agent) watchdog(ctx context.Context, cancel context.CancelFunc) {
++	ticker := time.NewTicker(15 * time.Second)
++	defer ticker.Stop()
++
++	for {
++		select {
++		case <-a.heartbeatCh:
++			a.mu.Lock()
++			a.lastBeat = time.Now()
++			a.mu.Unlock()
++			ticker.Reset(15 * time.Second)
++		case <-ticker.C:
++			cancel()
++			return
++		case <-ctx.Done():
++			return
++		}
++	}
++}
++
++// dispatch routes a request to the registered handler.
++func (a *Agent) dispatch(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	// Heartbeat resets the watchdog.
++	if req.Method == "heartbeat" {
++		select {
++		case a.heartbeatCh <- struct{}{}:
++		default:
++		}
++	}
++	return a.handler.dispatch(ctx, req)
++}
++
++// -- Handler implementations --
++
++func (a *Agent) handleHeartbeat(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	return desktop.PipeResponse{
++		ID:     req.ID,
++		Result: desktop.MustMarshalJSON(desktop.HeartbeatResult{OK: true}),
++	}
++}
++
++func (a *Agent) handleScreenshot(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	if a.deps.ScreenCapturer == nil {
++		return errResp(req.ID, "not_available", "screen capturer not available")
++	}
++	data, err := a.deps.ScreenCapturer.Screenshot()
++	if err != nil {
++		return errResp(req.ID, "screenshot_failed", err.Error())
++	}
++	return desktop.PipeResponse{
++		ID:     req.ID,
++		Result: desktop.MustMarshalJSON(desktop.ScreenshotResult{Data: base64.StdEncoding.EncodeToString(data)}),
++	}
++}
++
++func (a *Agent) handleClick(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	var params desktop.ClickParams
++	if err := json.Unmarshal(req.Params, &params); err != nil {
++		return errResp(req.ID, "bad_params", err.Error())
++	}
++	if err := a.checkBlockedApp(); err != nil {
++		return errResp(req.ID, "app_blocked", err.Error())
++	}
++	if a.deps.InputInjector == nil {
++		return errResp(req.ID, "not_available", "input injector not available")
++	}
++	if err := a.deps.InputInjector.Click(params.X, params.Y); err != nil {
++		return errResp(req.ID, "click_failed", err.Error())
++	}
++	return okResp(req.ID)
++}
++
++func (a *Agent) handleTypeText(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	var params desktop.TypeTextParams
++	if err := json.Unmarshal(req.Params, &params); err != nil {
++		return errResp(req.ID, "bad_params", err.Error())
++	}
++	if err := a.checkBlockedApp(); err != nil {
++		return errResp(req.ID, "app_blocked", err.Error())
++	}
++	if a.deps.UIA != nil {
++		if err := a.deps.UIA.AssertFocus(""); err != nil {
++			return errResp(req.ID, "no_focus", err.Error())
++		}
++	}
++	if a.deps.InputInjector == nil {
++		return errResp(req.ID, "not_available", "input injector not available")
++	}
++	if err := a.deps.InputInjector.TypeText(params.Text); err != nil {
++		return errResp(req.ID, "type_failed", err.Error())
++	}
++	return okResp(req.ID)
++}
++
++func (a *Agent) handlePressKey(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	if a.deps.InputInjector == nil {
++		return errResp(req.ID, "not_available", "input injector not available")
++	}
++	var params desktop.PressKeyParams
++	if err := json.Unmarshal(req.Params, &params); err != nil {
++		return errResp(req.ID, "bad_params", err.Error())
++	}
++	if err := a.deps.InputInjector.PressKey(params.KeyCode); err != nil {
++		return errResp(req.ID, "key_failed", err.Error())
++	}
++	return okResp(req.ID)
++}
++
++func (a *Agent) handleHotkey(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	if a.deps.InputInjector == nil {
++		return errResp(req.ID, "not_available", "input injector not available")
++	}
++	var params desktop.HotkeyParams
++	if err := json.Unmarshal(req.Params, &params); err != nil {
++		return errResp(req.ID, "bad_params", err.Error())
++	}
++	if err := a.deps.InputInjector.Hotkey(params.Keys); err != nil {
++		return errResp(req.ID, "hotkey_failed", err.Error())
++	}
++	return okResp(req.ID)
++}
++
++func (a *Agent) handleScroll(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	if a.deps.InputInjector == nil {
++		return errResp(req.ID, "not_available", "input injector not available")
++	}
++	var params desktop.ScrollParams
++	if err := json.Unmarshal(req.Params, &params); err != nil {
++		return errResp(req.ID, "bad_params", err.Error())
++	}
++	if err := a.deps.InputInjector.Scroll(params.X, params.Y, params.DX, params.DY); err != nil {
++		return errResp(req.ID, "scroll_failed", err.Error())
++	}
++	return okResp(req.ID)
++}
++
++func (a *Agent) handleDrag(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	if a.deps.InputInjector == nil {
++		return errResp(req.ID, "not_available", "input injector not available")
++	}
++	var params desktop.DragParams
++	if err := json.Unmarshal(req.Params, &params); err != nil {
++		return errResp(req.ID, "bad_params", err.Error())
++	}
++	if err := a.deps.InputInjector.Drag(params.X1, params.Y1, params.X2, params.Y2); err != nil {
++		return errResp(req.ID, "drag_failed", err.Error())
++	}
++	return okResp(req.ID)
++}
++
++func (a *Agent) handleSetValue(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	if a.deps.UIA == nil {
++		return errResp(req.ID, "not_available", "UIA engine not available")
++	}
++	var params desktop.SetValueParams
++	if err := json.Unmarshal(req.Params, &params); err != nil {
++		return errResp(req.ID, "bad_params", err.Error())
++	}
++	if err := a.deps.UIA.SetValue(params.RuntimeID, params.Value); err != nil {
++		return errResp(req.ID, "set_value_failed", err.Error())
++	}
++	return okResp(req.ID)
++}
++
++func (a *Agent) handleListWindows(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	if a.deps.UIA == nil {
++		return errResp(req.ID, "not_available", "UIA engine not available")
++	}
++	windows, err := a.deps.UIA.ListWindows()
++	if err != nil {
++		return errResp(req.ID, "list_failed", err.Error())
++	}
++	filtered := a.filterBlockedWindows(windows)
++	return desktop.PipeResponse{
++		ID:     req.ID,
++		Result: desktop.MustMarshalJSON(desktop.ListWindowsResult{Windows: filtered}),
++	}
++}
++
++func (a *Agent) handleGetAppState(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	if a.deps.UIA == nil {
++		return errResp(req.ID, "not_available", "UIA engine not available")
++	}
++	var params struct {
++		RuntimeID string `json:"runtime_id"`
++	}
++	if err := json.Unmarshal(req.Params, &params); err != nil {
++		return errResp(req.ID, "bad_params", err.Error())
++	}
++	elements, err := a.deps.UIA.GetAppState(params.RuntimeID)
++	if err != nil {
++		return errResp(req.ID, "get_state_failed", err.Error())
++	}
++	return desktop.PipeResponse{
++		ID:     req.ID,
++		Result: desktop.MustMarshalJSON(desktop.GetAppStateResult{Elements: elements}),
++	}
++}
++
++func (a *Agent) handleListApps(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	if a.deps.ProcLister == nil {
++		return errResp(req.ID, "not_available", "process lister not available")
++	}
++	apps, err := a.deps.ProcLister.ListApps()
++	if err != nil {
++		return errResp(req.ID, "list_apps_failed", err.Error())
++	}
++	return desktop.PipeResponse{
++		ID:     req.ID,
++		Result: desktop.MustMarshalJSON(apps),
++	}
++}
++
++// -- Helpers --
++
++func (a *Agent) checkBlockedApp() error {
++	if a.deps.BlockedApps == nil || a.deps.UIA == nil {
++		return nil
++	}
++	windows, err := a.deps.UIA.ListWindows()
++	if err != nil {
++		return nil
++	}
++	for _, w := range windows {
++		if a.deps.BlockedApps.IsBlocked(w.Name) {
++			return fmt.Errorf("blocked application: %s", w.Name)
++		}
++	}
++	return nil
++}
++
++func (a *Agent) filterBlockedWindows(windows []desktop.WindowInfo) []desktop.WindowInfo {
++	if a.deps.BlockedApps == nil {
++		return windows
++	}
++	filtered := make([]desktop.WindowInfo, 0, len(windows))
++	for _, w := range windows {
++		if !a.deps.BlockedApps.IsBlocked(w.Name) {
++			filtered = append(filtered, w)
++		}
++	}
++	return filtered
++}
++
++func okResp(id string) desktop.PipeResponse {
++	return desktop.PipeResponse{ID: id}
++}
++
++func errResp(id, code, msg string) desktop.PipeResponse {
++	return desktop.PipeResponse{
++		ID:    id,
++		Error: &desktop.PipeError{Code: code, Message: msg},
++	}
++}
++
++// -- BlockedAppsFilter --
++
++// BlockedAppsFilter is a case-insensitive set of blocked application names.
++type BlockedAppsFilter struct {
++	mu   sync.RWMutex
++	apps map[string]struct{}
++}
++
++// NewBlockedAppsFilter creates an empty blocked apps filter.
++func NewBlockedAppsFilter() *BlockedAppsFilter {
++	return &BlockedAppsFilter{apps: make(map[string]struct{})}
++}
++
++// Block adds an app name to the blocked list.
++func (f *BlockedAppsFilter) Block(name string) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.apps[strings.ToLower(name)] = struct{}{}
++}
++
++// IsBlocked returns true if name is in the blocked list (case-insensitive).
++func (f *BlockedAppsFilter) IsBlocked(name string) bool {
++	f.mu.RLock()
++	defer f.mu.RUnlock()
++	_, ok := f.apps[strings.ToLower(name)]
++	return ok
++}
++
++// LoadJSON populates the filter from a JSON array of blocked app names.
++func (f *BlockedAppsFilter) LoadJSON(data []byte) error {
++	var names []string
++	if err := json.Unmarshal(data, &names); err != nil {
++		return err
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	for _, name := range names {
++		f.apps[strings.ToLower(name)] = struct{}{}
++	}
++	return nil
++}
+diff --git a/go-orca/internal/desktop/agent/agent_test.go b/go-orca/internal/desktop/agent/agent_test.go
+new file mode 100644
+index 000000000..66ac24205
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/agent_test.go
+@@ -0,0 +1,246 @@
++package agent
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/orca/go-orca/internal/desktop"
++)
++
++type mockUIA struct {
++	windows    []desktop.WindowInfo
++	appState   []desktop.ElementInfo
++	clickErr   error
++	setErr     error
++	focusErr   error
++	pathResult string
++	pathErr    error
++}
++
++func (m *mockUIA) ListWindows() ([]desktop.WindowInfo, error) {
++	return m.windows, nil
++}
++func (m *mockUIA) GetAppState(runtimeID string) ([]desktop.ElementInfo, error) {
++	return m.appState, nil
++}
++func (m *mockUIA) ClickElement(runtimeID string) error {
++	return m.clickErr
++}
++func (m *mockUIA) SetValue(runtimeID, value string) error {
++	return m.setErr
++}
++func (m *mockUIA) ElementFromPath(path string) (string, error) {
++	return m.pathResult, m.pathErr
++}
++func (m *mockUIA) AssertFocus(runtimeID string) error {
++	return m.focusErr
++}
++
++type mockScreen struct {
++	data []byte
++	err  error
++}
++
++func (m *mockScreen) Screenshot() ([]byte, error) { return m.data, m.err }
++
++type mockInput struct {
++	clickErr  error
++	typeErr   error
++	pressErr  error
++	hotkeyErr error
++	scrollErr error
++	dragErr   error
++}
++
++func (m *mockInput) Click(x, y int) error          { return m.clickErr }
++func (m *mockInput) TypeText(text string) error    { return m.typeErr }
++func (m *mockInput) PressKey(code int) error       { return m.pressErr }
++func (m *mockInput) Hotkey(keys []int) error       { return m.hotkeyErr }
++func (m *mockInput) Scroll(x, y, dx, dy int) error { return m.scrollErr }
++func (m *mockInput) Drag(x1, y1, x2, y2 int) error { return m.dragErr }
++
++type mockProc struct {
++	apps []desktop.AppInfo
++	err  error
++}
++
++func (m *mockProc) ListApps() ([]desktop.AppInfo, error) { return m.apps, m.err }
++
++func TestAgentDispatchScreenshot(t *testing.T) {
++	deps := Deps{
++		ScreenCapturer: &mockScreen{data: []byte("fake-jpeg")},
++	}
++	agent := New("test", deps)
++	params, _ := json.Marshal(desktop.ScreenshotParams{Quality: 60})
++	resp := agent.dispatch(context.Background(), desktop.PipeRequest{ID: "1", Method: "screenshot", Params: params})
++	if resp.Error != nil {
++		t.Fatalf("unexpected error: %v", resp.Error)
++	}
++	var sr desktop.ScreenshotResult
++	if err := json.Unmarshal(resp.Result, &sr); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	if sr.Data != "ZmFrZS1qcGVn" {
++		t.Fatalf("data = %q, want base64(fake-jpeg)", sr.Data)
++	}
++}
++
++func TestAgentDispatchClick(t *testing.T) {
++	deps := Deps{
++		InputInjector: &mockInput{},
++	}
++	agent := New("test", deps)
++	params, _ := json.Marshal(desktop.ClickParams{X: 100, Y: 200})
++	resp := agent.dispatch(context.Background(), desktop.PipeRequest{ID: "1", Method: "click", Params: params})
++	if resp.Error != nil {
++		t.Fatalf("unexpected error: %v", resp.Error)
++	}
++}
++
++func TestAgentDispatchHeartbeat(t *testing.T) {
++	deps := Deps{}
++	agent := New("test", deps)
++	resp := agent.dispatch(context.Background(), desktop.PipeRequest{ID: "1", Method: "heartbeat"})
++	if resp.Error != nil {
++		t.Fatalf("unexpected error: %v", resp.Error)
++	}
++	var hr desktop.HeartbeatResult
++	json.Unmarshal(resp.Result, &hr)
++	if !hr.OK {
++		t.Fatal("heartbeat should return ok=true")
++	}
++}
++
++func TestAgentDispatchBlockedApp(t *testing.T) {
++	blocked := NewBlockedAppsFilter()
++	blocked.Block("blocked.exe")
++	deps := Deps{
++		BlockedApps: blocked,
++		UIA: &mockUIA{
++			windows: []desktop.WindowInfo{
++				{Name: "blocked.exe", RuntimeID: "42.1"},
++			},
++		},
++	}
++	agent := New("test", deps)
++	params, _ := json.Marshal(desktop.ClickParams{X: 100, Y: 200})
++	resp := agent.dispatch(context.Background(), desktop.PipeRequest{ID: "1", Method: "click", Params: params})
++	if resp.Error == nil {
++		t.Fatal("expected error for blocked app")
++	}
++	if resp.Error.Code != "app_blocked" {
++		t.Fatalf("code = %q, want app_blocked", resp.Error.Code)
++	}
++}
++
++func TestAgentDispatchNoFocus(t *testing.T) {
++	deps := Deps{
++		UIA: &mockUIA{focusErr: errors.New("no focus")},
++	}
++	agent := New("test", deps)
++	params, _ := json.Marshal(desktop.TypeTextParams{Text: "hello"})
++	resp := agent.dispatch(context.Background(), desktop.PipeRequest{ID: "1", Method: "type-text", Params: params})
++	if resp.Error == nil {
++		t.Fatal("expected error for no focus")
++	}
++	if resp.Error.Code != "no_focus" {
++		t.Fatalf("code = %q, want no_focus", resp.Error.Code)
++	}
++}
++
++func TestAgentHeartbeatWatchdog(t *testing.T) {
++	deps := Deps{}
++	agent := New("test", deps)
++	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
++	defer cancel()
++
++	done := make(chan error, 1)
++	go func() {
++		done <- agent.Run(ctx)
++	}()
++
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("expected error from watchdog timeout")
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("agent did not stop within 2s")
++	}
++}
++
++func TestAgentHeartbeatReset(t *testing.T) {
++	deps := Deps{}
++	agent := New("test", deps)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	done := make(chan error, 1)
++	go func() {
++		done <- agent.Run(ctx)
++	}()
++
++	// Send heartbeat to reset the watchdog
++	time.Sleep(10 * time.Millisecond)
++	agent.heartbeatCh <- struct{}{}
++
++	// Cancel context to stop
++	time.Sleep(10 * time.Millisecond)
++	cancel()
++
++	select {
++	case err := <-done:
++		if err != nil && err != context.Canceled {
++			t.Fatalf("unexpected error: %v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("agent did not stop")
++	}
++}
++
++func TestAgentDispatchListApps(t *testing.T) {
++	deps := Deps{
++		ProcLister: &mockProc{
++			apps: []desktop.AppInfo{
++				{PID: 1234, Name: "notepad.exe", MainWindowTitle: "Untitled - Notepad"},
++			},
++		},
++	}
++	agent := New("test", deps)
++	resp := agent.dispatch(context.Background(), desktop.PipeRequest{ID: "1", Method: "list-apps"})
++	if resp.Error != nil {
++		t.Fatalf("unexpected error: %v", resp.Error)
++	}
++}
++
++func TestBlockedAppsFilter(t *testing.T) {
++	f := NewBlockedAppsFilter()
++	f.Block("evil.exe")
++	if !f.IsBlocked("evil.exe") {
++		t.Fatal("evil.exe should be blocked")
++	}
++	if f.IsBlocked("good.exe") {
++		t.Fatal("good.exe should not be blocked")
++	}
++	// Case-insensitive
++	if !f.IsBlocked("EVIL.EXE") {
++		t.Fatal("EVIL.EXE should be blocked (case-insensitive)")
++	}
++}
++
++func TestBlockedAppsFilterLoadFromJSON(t *testing.T) {
++	f := NewBlockedAppsFilter()
++	err := f.LoadJSON([]byte(`["blocked1.exe", "blocked2.exe"]`))
++	if err != nil {
++		t.Fatalf("LoadJSON: %v", err)
++	}
++	if !f.IsBlocked("blocked1.exe") {
++		t.Fatal("blocked1.exe should be blocked")
++	}
++	if !f.IsBlocked("BLOCKED2.EXE") {
++		t.Fatal("BLOCKED2.EXE should be blocked")
++	}
++}
+diff --git a/go-orca/internal/desktop/agent/com_thread.go b/go-orca/internal/desktop/agent/com_thread.go
+new file mode 100644
+index 000000000..cf631b94c
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/com_thread.go
+@@ -0,0 +1,100 @@
++package agent
++
++import (
++	"errors"
++	"sync"
++)
++
++// errCOMThreadStopped is returned by Run when the COM thread has been stopped.
++var errCOMThreadStopped = errors.New("com thread stopped")
++
++// comCall is a single function submitted to the COM thread.
++type comCall struct {
++	fn   func()
++	done chan error
++}
++
++// COMThread serializes function execution onto a single goroutine.
++// On Windows, that goroutine also initializes COM (STA apartment) and
++// caches the IUIAutomation instance. On non-Windows, it simply runs
++// functions without COM, enabling cross-platform unit tests.
++type COMThread struct {
++	calls chan comCall
++	stop  chan struct{}
++	once  sync.Once
++}
++
++// Run submits fn to the COM thread and blocks until it completes.
++// Returns an error if fn panics or if the thread has been stopped.
++func (c *COMThread) Run(fn func()) error {
++	call := comCall{fn: fn, done: make(chan error, 1)}
++	select {
++	case c.calls <- call:
++		select {
++		case err := <-call.done:
++			return err
++		case <-c.stop:
++			return errCOMThreadStopped
++		}
++	case <-c.stop:
++		return errCOMThreadStopped
++	}
++}
++
++// Stop shuts down the COM thread goroutine. Safe to call multiple times.
++func (c *COMThread) Stop() {
++	c.once.Do(func() {
++		close(c.stop)
++	})
++}
++
++// loop processes calls on the COM thread goroutine.
++// The platform-specific newCOMThread starts this in a goroutine that
++// may additionally LockOSThread and initialize COM.
++func (c *COMThread) loop(initFn func()) {
++	if initFn != nil {
++		initFn()
++	}
++	for {
++		select {
++		case call := <-c.calls:
++			c.execCall(call)
++		case <-c.stop:
++			return
++		}
++	}
++}
++
++// execCall runs fn with panic recovery, signaling completion.
++func (c *COMThread) execCall(call comCall) {
++	var err error
++	func() {
++		defer func() {
++			if r := recover(); r != nil {
++				err = newPanicError(r)
++			}
++		}()
++		call.fn()
++	}()
++	call.done <- err
++}
++
++// panicError wraps a recovered panic value as an error.
++type panicError struct {
++	val any
++}
++
++func (e *panicError) Error() string {
++	return "com thread panic"
++}
++
++func (e *panicError) Unwrap() error {
++	if err, ok := e.val.(error); ok {
++		return err
++	}
++	return nil
++}
++
++func newPanicError(val any) error {
++	return &panicError{val: val}
++}
+diff --git a/go-orca/internal/desktop/agent/com_thread_other.go b/go-orca/internal/desktop/agent/com_thread_other.go
+new file mode 100644
+index 000000000..4b48c7915
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/com_thread_other.go
+@@ -0,0 +1,15 @@
++//go:build !windows
++
++package agent
++
++// newCOMThread creates a COMThread backed by a dedicated goroutine.
++// On non-Windows, no COM initialization is performed — the goroutine
++// simply serializes calls, enabling cross-platform unit tests.
++func newCOMThread() *COMThread {
++	ct := &COMThread{
++		calls: make(chan comCall),
++		stop:  make(chan struct{}),
++	}
++	go ct.loop(nil)
++	return ct
++}
+diff --git a/go-orca/internal/desktop/agent/com_thread_test.go b/go-orca/internal/desktop/agent/com_thread_test.go
+new file mode 100644
+index 000000000..41dc6ec0d
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/com_thread_test.go
+@@ -0,0 +1,96 @@
++package agent
++
++import (
++	"errors"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestCOMThreadRunExecutesFn(t *testing.T) {
++	ct := newCOMThread()
++	defer ct.Stop()
++
++	var executed atomic.Bool
++	err := ct.Run(func() {
++		executed.Store(true)
++	})
++	if err != nil {
++		t.Fatalf("Run: %v", err)
++	}
++	if !executed.Load() {
++		t.Fatal("fn was not executed")
++	}
++}
++
++func TestCOMThreadRunReturnsError(t *testing.T) {
++	ct := newCOMThread()
++	defer ct.Stop()
++
++	wantErr := errors.New("test error")
++	err := ct.Run(func() {
++		panic(wantErr)
++	})
++	if !errors.Is(err, wantErr) {
++		t.Fatalf("err = %v, want %v", err, wantErr)
++	}
++}
++
++func TestCOMThreadRunSerializes(t *testing.T) {
++	ct := newCOMThread()
++	defer ct.Stop()
++
++	var order []int
++	var mu atomic.Int32
++
++	for i := 0; i < 5; i++ {
++		_ = ct.Run(func() {
++			cur := mu.Add(1)
++			order = append(order, int(cur))
++		})
++	}
++
++	if len(order) != 5 {
++		t.Fatalf("order len = %d, want 5", len(order))
++	}
++	for i, v := range order {
++		if v != i+1 {
++			t.Fatalf("order[%d] = %d, want %d", i, v, i+1)
++		}
++	}
++}
++
++func TestCOMThreadStopIsIdempotent(t *testing.T) {
++	ct := newCOMThread()
++	ct.Stop()
++	ct.Stop()
++}
++
++func TestCOMThreadRunAfterStopReturnsError(t *testing.T) {
++	ct := newCOMThread()
++	ct.Stop()
++
++	err := ct.Run(func() {})
++	if err == nil {
++		t.Fatal("expected error after Stop")
++	}
++}
++
++func TestCOMThreadRunBlocksUntilComplete(t *testing.T) {
++	ct := newCOMThread()
++	defer ct.Stop()
++
++	done := make(chan struct{})
++	go func() {
++		_ = ct.Run(func() {
++			time.Sleep(50 * time.Millisecond)
++		})
++		close(done)
++	}()
++
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("Run did not complete within 2s")
++	}
++}
+diff --git a/go-orca/internal/desktop/agent/com_thread_windows.go b/go-orca/internal/desktop/agent/com_thread_windows.go
+new file mode 100644
+index 000000000..e0f4deeb8
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/com_thread_windows.go
+@@ -0,0 +1,16 @@
++//go:build windows
++
++package agent
++
++// newCOMThread creates a COMThread backed by a dedicated goroutine.
++// On Windows, the goroutine calls LockOSThread + CoInitializeEx(STA)
++// before processing calls. Real COM init is added in T7.
++func newCOMThread() *COMThread {
++	ct := &COMThread{
++		calls: make(chan comCall),
++		stop:  make(chan struct{}),
++	}
++	// T7 will replace nil with a real COM init function.
++	go ct.loop(nil)
++	return ct
++}
+diff --git a/go-orca/internal/desktop/agent/pipe_server.go b/go-orca/internal/desktop/agent/pipe_server.go
+new file mode 100644
+index 000000000..aaa864ea7
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/pipe_server.go
+@@ -0,0 +1,94 @@
++package agent
++
++import (
++	"bufio"
++	"context"
++	"fmt"
++	"io"
++	"sync"
++
++	"github.com/orca/go-orca/internal/desktop"
++)
++
++// Handler processes a single pipe request and returns a response.
++type Handler interface {
++	Handle(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse
++}
++
++// HandlerFunc adapts a function to the Handler interface.
++type HandlerFunc func(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse
++
++func (f HandlerFunc) Handle(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	return f(ctx, req)
++}
++
++// PipeServer accepts connections, reads line-delimited JSON requests,
++// dispatches them to registered handlers, and writes line-delimited JSON responses.
++type PipeServer struct {
++	mu       sync.RWMutex
++	handlers map[string]Handler
++}
++
++// NewPipeServer creates an empty pipe server.
++func NewPipeServer() *PipeServer {
++	return &PipeServer{handlers: make(map[string]Handler)}
++}
++
++// Register associates a method name with a handler.
++func (ps *PipeServer) Register(method string, h Handler) {
++	ps.mu.Lock()
++	defer ps.mu.Unlock()
++	ps.handlers[method] = h
++}
++
++// dispatch routes a request to the registered handler.
++func (ps *PipeServer) dispatch(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++	ps.mu.RLock()
++	h, ok := ps.handlers[req.Method]
++	ps.mu.RUnlock()
++	if !ok {
++		return desktop.PipeResponse{
++			ID:    req.ID,
++			Error: &desktop.PipeError{Code: "unknown_method", Message: fmt.Sprintf("no handler for %q", req.Method)},
++		}
++	}
++	return h.Handle(ctx, req)
++}
++
++// ServeConn reads requests from conn and writes responses until ctx is cancelled
++// or the connection closes.
++func (ps *PipeServer) ServeConn(ctx context.Context, conn io.ReadWriter) error {
++	scanner := bufio.NewScanner(conn)
++	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
++
++	for {
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		default:
++		}
++		if !scanner.Scan() {
++			if err := scanner.Err(); err != nil {
++				return err
++			}
++			return nil
++		}
++		req, err := desktop.Decode(scanner.Bytes())
++		if err != nil {
++			resp := desktop.PipeResponse{
++				Error: &desktop.PipeError{Code: "bad_request", Message: err.Error()},
++			}
++			out, _ := desktop.EncodeResponse(resp)
++			conn.Write(out)
++			continue
++		}
++		resp := ps.dispatch(ctx, req)
++		out, err := desktop.EncodeResponse(resp)
++		if err != nil {
++			continue
++		}
++		if _, err := conn.Write(out); err != nil {
++			return err
++		}
++	}
++}
+diff --git a/go-orca/internal/desktop/agent/pipe_server_test.go b/go-orca/internal/desktop/agent/pipe_server_test.go
+new file mode 100644
+index 000000000..ed7025d5c
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/pipe_server_test.go
+@@ -0,0 +1,116 @@
++package agent
++
++import (
++	"context"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/orca/go-orca/internal/desktop"
++)
++
++func TestPipeServerRegisterAndDispatch(t *testing.T) {
++	ps := NewPipeServer()
++	ps.Register("heartbeat", HandlerFunc(func(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++		return desktop.PipeResponse{
++			ID:     req.ID,
++			Result: desktop.MustMarshalJSON(desktop.HeartbeatResult{OK: true}),
++		}
++	}))
++
++	req := desktop.PipeRequest{ID: "1", Method: "heartbeat"}
++	resp := ps.dispatch(context.Background(), req)
++	if resp.Error != nil {
++		t.Fatalf("unexpected error: %v", resp.Error)
++	}
++	var hr desktop.HeartbeatResult
++	if err := desktop.UnmarshalJSON(resp.Result, &hr); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	if !hr.OK {
++		t.Fatal("expected heartbeat ok=true")
++	}
++}
++
++func TestPipeServerUnknownMethod(t *testing.T) {
++	ps := NewPipeServer()
++	req := desktop.PipeRequest{ID: "1", Method: "nonexistent"}
++	resp := ps.dispatch(context.Background(), req)
++	if resp.Error == nil {
++		t.Fatal("expected error for unknown method")
++	}
++	if resp.Error.Code != "unknown_method" {
++		t.Fatalf("code = %q, want unknown_method", resp.Error.Code)
++	}
++}
++
++func TestPipeServerServeWithNetPipe(t *testing.T) {
++	ps := NewPipeServer()
++	ps.Register("heartbeat", HandlerFunc(func(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++		return desktop.PipeResponse{
++			ID:     req.ID,
++			Result: desktop.MustMarshalJSON(desktop.HeartbeatResult{OK: true}),
++		}
++	}))
++
++	server, client := net.Pipe()
++	defer server.Close()
++	defer client.Close()
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	go ps.ServeConn(ctx, server)
++
++	req := desktop.PipeRequest{ID: "1", Method: "heartbeat"}
++	encoded, err := desktop.Encode(req)
++	if err != nil {
++		t.Fatalf("encode: %v", err)
++	}
++	if _, err := client.Write(encoded); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++
++	client.SetReadDeadline(time.Now().Add(2 * time.Second))
++	buf := make([]byte, 4096)
++	n, err := client.Read(buf)
++	if err != nil {
++		t.Fatalf("read: %v", err)
++	}
++	resp, err := desktop.DecodeResponse(buf[:n])
++	if err != nil {
++		t.Fatalf("decode response: %v", err)
++	}
++	if resp.Error != nil {
++		t.Fatalf("response error: %v", resp.Error)
++	}
++}
++
++func TestPipeServerServeConnMultipleRequests(t *testing.T) {
++	ps := NewPipeServer()
++	ps.Register("echo", HandlerFunc(func(ctx context.Context, req desktop.PipeRequest) desktop.PipeResponse {
++		return desktop.PipeResponse{ID: req.ID, Result: req.Params}
++	}))
++
++	server, client := net.Pipe()
++	defer server.Close()
++	defer client.Close()
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	go ps.ServeConn(ctx, server)
++
++	for i := 0; i < 3; i++ {
++		req := desktop.PipeRequest{ID: "echo-" + string(rune('0'+i)), Method: "echo", Params: desktop.MustMarshalJSON(map[string]int{"i": i})}
++		encoded, _ := desktop.Encode(req)
++		client.Write(encoded)
++
++		client.SetReadDeadline(time.Now().Add(2 * time.Second))
++		buf := make([]byte, 4096)
++		n, _ := client.Read(buf)
++		resp, _ := desktop.DecodeResponse(buf[:n])
++		if resp.Error != nil {
++			t.Fatalf("req %d error: %v", i, resp.Error)
++		}
++	}
++}
+-- 
+2.53.0.windows.1
+

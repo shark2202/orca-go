@@ -1,0 +1,194 @@
+From b2a6ba69cb718c516c9ae83bccf14175bcb05213 Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Mon, 6 Jul 2026 11:27:12 +0800
+Subject: [PATCH 09/16] feat(desktop): wire desktop manager into server, add WS
+ desktop screencast actions (T20)
+
+---
+ go-orca/internal/server/server.go             | 76 ++++++++++++++++---
+ go-orca/main_desktop.go                       |  5 +-
+ .../virtual-desktop-computer-use/tasks.md     |  4 +-
+ 3 files changed, 69 insertions(+), 16 deletions(-)
+
+diff --git a/go-orca/internal/server/server.go b/go-orca/internal/server/server.go
+index 8f6894ae4..b23664ed9 100644
+--- a/go-orca/internal/server/server.go
++++ b/go-orca/internal/server/server.go
+@@ -7,11 +7,13 @@ import (
+ 	"io/fs"
+ 	"log"
+ 	"net/http"
++	"os"
+ 	"sync"
+ 	"time"
+ 
+ 	"github.com/gorilla/websocket"
+ 	"github.com/orca/go-orca/internal/browser"
++	"github.com/orca/go-orca/internal/desktop"
+ 	"github.com/orca/go-orca/internal/project"
+ 	"github.com/orca/go-orca/internal/rpc"
+ 	"github.com/orca/go-orca/internal/terminal"
+@@ -19,25 +21,48 @@ import (
+ 
+ // Server is the daemon: RPC + HTTP + WebSocket.
+ type Server struct {
+-	termMgr   *terminal.Manager
+-	brwMgr    *browser.Manager
+-	projStore *project.Store
+-	rpcSrv    *rpc.Server
+-	upgrader  websocket.Upgrader
++	termMgr        *terminal.Manager
++	brwMgr         *browser.Manager
++	projStore      *project.Store
++	rpcSrv         *rpc.Server
++	upgrader       websocket.Upgrader
++	deskMgr        *desktop.Manager
++	deskScreencast *desktop.ScreencastManager
+ }
+ 
+ func New() *Server {
++	wts, _ := desktop.NewWTSSessionAPI()
++	account, _ := desktop.NewAccountAPI()
++	injector, _ := desktop.NewProcessInjector()
++	rdp, _ := desktop.NewRDPLauncher()
++	exePath, _ := os.Executable()
++
++	deskMgr := desktop.NewManager(desktop.Deps{
++		WTS:      wts,
++		Account:  account,
++		Injector: injector,
++		RDP:      rdp,
++		PipeDial: func(pipePath string, timeout time.Duration) (desktop.PipeCaller, error) {
++			return desktop.Dial(pipePath, timeout)
++		},
++		ExePath: exePath,
++	})
++
+ 	return &Server{
+-		termMgr:   terminal.NewManager(),
+-		brwMgr:    browser.NewManager(),
+-		projStore: project.NewStore(),
+-		rpcSrv:    rpc.NewServer(),
+-		upgrader:  websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }},
++		termMgr:        terminal.NewManager(),
++		brwMgr:         browser.NewManager(),
++		projStore:      project.NewStore(),
++		rpcSrv:         rpc.NewServer(),
++		upgrader:       websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }},
++		deskMgr:        deskMgr,
++		deskScreencast: desktop.NewScreencastManager(deskMgr),
+ 	}
+ }
+ 
+ func (s *Server) Start() error {
+ 	s.registerHandlers()
++	desktop.RegisterRPC(s.rpcSrv, s.deskMgr)
++	go s.deskMgr.Recover()
+ 	if err := s.rpcSrv.Listen(); err != nil {
+ 		return err
+ 	}
+@@ -291,7 +316,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+ 	defer conn.Close()
+ 
+ 	connMu := &sync.Mutex{}
+-	subs := make(map[string]chan []byte) // session -> per-client channel
++	subs := make(map[string]chan []byte)    // session -> per-client channel
++	desktopStops := make(map[string]func()) // session -> screencast stop fn
+ 
+ 	// Pump: fan-in from all subscribed channels to this WebSocket client
+ 	go func() {
+@@ -381,13 +407,39 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+ 			s.brwMgr.TypeText(cmd.Project, cmd.Tab, cmd.Text)
+ 		case "screencast.key":
+ 			s.brwMgr.PressKey(cmd.Project, cmd.Tab, cmd.KeyCode)
++		case "desktop.screencast.start":
++			stopFn := s.deskScreencast.Start(cmd.Session, func(b64 string) {
++				connMu.Lock()
++				msg, _ := json.Marshal(map[string]any{
++					"type":    "desktop_screencast",
++					"session": cmd.Session,
++					"data":    b64,
++				})
++				conn.WriteMessage(websocket.TextMessage, msg)
++				connMu.Unlock()
++			})
++			desktopStops[cmd.Session] = stopFn
++		case "desktop.screencast.stop":
++			if stopFn, ok := desktopStops[cmd.Session]; ok {
++				stopFn()
++				delete(desktopStops, cmd.Session)
++			}
++		case "desktop.screencast.click":
++			s.deskScreencast.Click(cmd.Session, int(cmd.X), int(cmd.Y))
++		case "desktop.screencast.type":
++			s.deskScreencast.Type(cmd.Session, cmd.Text)
++		case "desktop.screencast.key":
++			s.deskScreencast.Key(cmd.Session, cmd.KeyCode)
+ 		}
+ 		connMu.Unlock()
+ 	}
+-	// Tear down: unsubscribe all channels on disconnect
++	// Tear down: unsubscribe all channels and stop desktop screencasts on disconnect
+ 	for session, ch := range subs {
+ 		s.termMgr.Unsubscribe(session, ch)
+ 	}
++	for _, stopFn := range desktopStops {
++		stopFn()
++	}
+ }
+ 
+ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
+diff --git a/go-orca/main_desktop.go b/go-orca/main_desktop.go
+index 303baa79f..e291d3cd9 100644
+--- a/go-orca/main_desktop.go
++++ b/go-orca/main_desktop.go
+@@ -3,6 +3,7 @@ package main
+ import (
+ 	"context"
+ 	"encoding/base64"
++	"errors"
+ 	"fmt"
+ 	"os"
+ 	"strings"
+@@ -34,7 +35,7 @@ func desktopCreateCmd() *cobra.Command {
+ 				return err
+ 			}
+ 			if resp.Error != "" {
+-				return fmt.Errorf(resp.Error)
++				return errors.New(resp.Error)
+ 			}
+ 			fmt.Println(resp.Result.(map[string]any)["session"])
+ 			return nil
+@@ -300,7 +301,7 @@ func computerScreenshotCmd() *cobra.Command {
+ 				return err
+ 			}
+ 			if resp.Error != "" {
+-				return fmt.Errorf(resp.Error)
++				return errors.New(resp.Error)
+ 			}
+ 			b64 := resp.Result.(map[string]any)["data"].(string)
+ 			raw, _ := base64.StdEncoding.DecodeString(b64)
+diff --git a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+index 9f9b1843b..0982a0429 100644
+--- a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
++++ b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+@@ -62,14 +62,14 @@
+ - [x] 8.1 Register `desktop.create`/`desktop.list`/`desktop.kill` handlers in `server.go`: bridge to `desktop.Manager` methods
+ - [x] 8.2 Register `computer.list-apps`/`computer.list-windows`/`computer.get-app-state` handlers: bridge to UIA engine, return JSON snapshot
+ - [x] 8.3 Register `computer.click`/`computer.type-text`/`computer.press-key`/`computer.hotkey`/`computer.scroll`/`computer.drag`/`computer.set-value`/`computer.perform-secondary-action`/`computer.paste-text`/`computer.screenshot` handlers
+-- [ ] 8.4 Add `desktop.Manager` field to `Server` struct, initialize in `New()`, wire into existing handler registration flow
++- [x] 8.4 Add `desktop.Manager` field to `Server` struct, initialize in `New()`, wire into existing handler registration flow
+ 
+ ## 9. WebSocket Desktop Screencast
+ 
+ - [x] 9.1 Add WebSocket actions in `server.go`: `desktop.screencast.start`/`desktop.screencast.stop` — start/stop periodic screenshot capture from target session
+ - [x] 9.2 Implement screencast pump: goroutine per subscribed desktop tab, captures screenshot at ~5-10 FPS, sends as `{type: "desktop-screencast", desktopId, data: base64}` WebSocket message
+ - [x] 9.3 Add WebSocket input actions: `desktop.screencast.click`/`desktop.screencast.type`/`desktop.screencast.key` — bridge to input injection in target session
+-- [ ] 9.4 Implement screencast cleanup on WebSocket disconnect: stop all goroutines for the disconnected client
++- [x] 9.4 Implement screencast cleanup on WebSocket disconnect: stop all goroutines for the disconnected client
+ 
+ ## 10. Web UI Desktop Tab
+ 
+-- 
+2.53.0.windows.1
+

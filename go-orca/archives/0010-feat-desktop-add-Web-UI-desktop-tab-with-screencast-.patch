@@ -1,0 +1,361 @@
+From e10c7318c2cfa6b87ef44d2a0368f8119f7504fc Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Mon, 6 Jul 2026 11:34:53 +0800
+Subject: [PATCH 10/16] feat(desktop): add Web UI desktop tab with screencast
+ canvas and session selector (T21)
+
+---
+ go-orca/internal/server/web/app.js            | 178 +++++++++++++++++-
+ go-orca/internal/server/web/index.html        |  13 ++
+ .../virtual-desktop-computer-use/tasks.md     |  10 +-
+ 3 files changed, 186 insertions(+), 15 deletions(-)
+
+diff --git a/go-orca/internal/server/web/app.js b/go-orca/internal/server/web/app.js
+index 1000b4793..8db8775d0 100644
+--- a/go-orca/internal/server/web/app.js
++++ b/go-orca/internal/server/web/app.js
+@@ -5,7 +5,8 @@
+ const ws = new WebSocket(`ws://${location.host}/ws`);
+ const terms = {};        // sessionId → {term, fit, project, readOnly}
+ const browserTabs = {};  // tabId → {project, url, readOnly, screencasting}
+-const openTabs = [];     // [{type:'terminal'|'browser', id, project, label}]
++const desktopTabs = {};  // sessionId → {project, screencasting, readOnly}
++const openTabs = [];     // [{type:'terminal'|'browser'|'desktop', id, project, label}]
+ let activeTab = null;    // {type, id, project}
+ const expandedProjects = new Set();
+ const projectData = {};  // name → {cwd, headless}
+@@ -19,6 +20,8 @@ ws.onmessage = (ev) => {
+     terms[msg.session].term.write(UA(msg.data));
+   } else if (msg.type === 'screencast' && activeTab?.type === 'browser' && activeTab.id === msg.tab) {
+     drawFrame(msg.data);
++  } else if (msg.type === 'desktop_screencast' && activeTab?.type === 'desktop' && activeTab.id === msg.session) {
++    drawDesktopFrame(msg.data);
+   }
+ };
+ 
+@@ -99,12 +102,20 @@ async function loadProjectChildren(name) {
+       el.appendChild(childItem('browser', t.id, name, truncate(t.url || 'blank', 20)));
+     });
+   }
++  // Desktop sessions
++  const dr = await rpc('desktop.list', {project: name});
++  if (!dr.error && dr.result) {
++    dr.result.forEach(s => {
++      el.appendChild(childItem('desktop', s.id, name, '🖥 ' + truncate(s.id, 12)));
++    });
++  }
+   // Action buttons
+   const acts = document.createElement('div');
+   acts.style.cssText = 'padding:4px 8px;display:flex;gap:6px;';
+   acts.innerHTML = `
+     <button class="child-add" onclick="createTerminal('${name}')" style="background:none;border:1px solid var(--border);color:var(--dim);border-radius:4px;padding:2px 6px;cursor:pointer;font-size:11px;">+ Terminal</button>
+     <button class="child-add" onclick="createBrowserTab('${name}')" style="background:none;border:1px solid var(--border);color:var(--dim);border-radius:4px;padding:2px 6px;cursor:pointer;font-size:11px;">+ Browser</button>
++    <button class="child-add" onclick="createDesktopSession('${name}')" style="background:none;border:1px solid var(--border);color:var(--dim);border-radius:4px;padding:2px 6px;cursor:pointer;font-size:11px;">+ Desktop</button>
+   `;
+   el.appendChild(acts);
+ }
+@@ -115,11 +126,15 @@ function childItem(type, id, project, label) {
+   const isActive = activeTab?.type === type && activeTab?.id === id;
+   if (isActive) div.classList.add('active');
+   div.innerHTML = `
+-    <span class="icon">${type === 'terminal' ? '▶' : '🌐'}</span>
++    <span class="icon">${type === 'terminal' ? '▶' : type === 'browser' ? '🌐' : '🖥'}</span>
+     <span class="label">${esc(label)}</span>
+     <span class="actions"><button onclick="event.stopPropagation();closeTab('${type}','${id}','${project}')">✕</button></span>
+   `;
+-  div.onclick = () => type === 'terminal' ? switchToTerminal(id) : switchToBrowser(project, id);
++  div.onclick = () => {
++    if (type === 'terminal') switchToTerminal(id);
++    else if (type === 'browser') switchToBrowser(project, id);
++    else switchToDesktop(id);
++  };
+   return div;
+ }
+ 
+@@ -212,11 +227,15 @@ function ensureTerm(sessionId) {
+ }
+ 
+ function switchToTerminal(sessionId) {
+-  // Stop browser screencast if switching from browser
++  // Stop browser/desktop screencast if switching from those
+   if (activeTab?.type === 'browser') {
+     sendWS('screencast.stop', {project: activeTab.project, tab: activeTab.id});
+     browserTabs[activeTab.id].screencasting = false;
+   }
++  if (activeTab?.type === 'desktop') {
++    sendWS('desktop.screencast.stop', {session: activeTab.id});
++    if (desktopTabs[activeTab.id]) desktopTabs[activeTab.id].screencasting = false;
++  }
+   ensureTerm(sessionId);
+   activeTab = {type: 'terminal', id: sessionId, project: terms[sessionId].project};
+   // Show terminal, hide browser
+@@ -258,9 +277,14 @@ async function switchToBrowser(project, tabId) {
+     sendWS('screencast.stop', {project: activeTab.project, tab: activeTab.id});
+     if (browserTabs[activeTab.id]) browserTabs[activeTab.id].screencasting = false;
+   }
++  if (activeTab?.type === 'desktop') {
++    sendWS('desktop.screencast.stop', {session: activeTab.id});
++    if (desktopTabs[activeTab.id]) desktopTabs[activeTab.id].screencasting = false;
++  }
+   activeTab = {type: 'browser', id: tabId, project};
+-  // Show browser, hide terminal
++  // Show browser, hide terminal/desktop
+   document.getElementById('terminal-area').style.display = 'none';
++  document.getElementById('desktop-area').style.display = 'none';
+   document.getElementById('browser-area').style.display = 'flex';
+   // Start screencast
+   if (!browserTabs[tabId].screencasting) {
+@@ -296,6 +320,104 @@ async function newBrowserTab() {
+   }
+ }
+ 
++// === Desktop (RDP sessions) ===
++async function createDesktopSession(project) {
++  const r = await rpc('desktop.create', {project, password: ''});
++  if (r.result?.session) {
++    const sid = r.result.session;
++    desktopTabs[sid] = {project, screencasting: false, readOnly: false};
++    addOpenTab('desktop', sid, project, '🖥 ' + truncate(sid, 12));
++    switchToDesktop(sid);
++  }
++}
++
++async function switchToDesktop(sessionId) {
++  if (activeTab?.type === 'browser') {
++    sendWS('screencast.stop', {project: activeTab.project, tab: activeTab.id});
++    if (browserTabs[activeTab.id]) browserTabs[activeTab.id].screencasting = false;
++  }
++  if (activeTab?.type === 'desktop' && activeTab.id !== sessionId) {
++    sendWS('desktop.screencast.stop', {session: activeTab.id});
++    if (desktopTabs[activeTab.id]) desktopTabs[activeTab.id].screencasting = false;
++  }
++  activeTab = {type: 'desktop', id: sessionId, project: desktopTabs[sessionId]?.project || ''};
++  document.getElementById('terminal-area').style.display = 'none';
++  document.getElementById('browser-area').style.display = 'none';
++  document.getElementById('desktop-area').style.display = 'flex';
++  if (!desktopTabs[sessionId].screencasting) {
++    sendWS('desktop.screencast.start', {session: sessionId});
++    desktopTabs[sessionId].screencasting = true;
++  }
++  await refreshDesktopSessionList(sessionId);
++  const canvas = document.getElementById('desktop-canvas');
++  canvas.setAttribute('tabindex', '0');
++  canvas.focus();
++  renderTabBar();
++  refreshSidebarActive();
++}
++
++async function refreshDesktopSessionList(currentId) {
++  const sel = document.getElementById('desktop-session-select');
++  const r = await rpc('desktop.list', {});
++  const sessions = r.result || [];
++  sel.innerHTML = '';
++  for (const s of sessions) {
++    const opt = document.createElement('option');
++    opt.value = s.id;
++    opt.textContent = `${truncate(s.id, 8)} [${s.status}]`;
++    if (s.id === currentId) opt.selected = true;
++    sel.appendChild(opt);
++  }
++}
++
++function switchDesktopSession() {
++  const sid = document.getElementById('desktop-session-select').value;
++  if (sid && desktopTabs[sid]) switchToDesktop(sid);
++}
++
++async function newDesktopSession() {
++  if (activeTab?.type === 'desktop') {
++    await createDesktopSession(activeTab.project || 'default');
++  }
++}
++
++async function killDesktopSession() {
++  if (activeTab?.type !== 'desktop') return;
++  const sid = activeTab.id;
++  sendWS('desktop.screencast.stop', {session: sid});
++  await rpc('desktop.kill', {session: sid});
++  delete desktopTabs[sid];
++  const idx = openTabs.findIndex(t => t.type === 'desktop' && t.id === sid);
++  if (idx >= 0) openTabs.splice(idx, 1);
++  if (openTabs.length > 0) {
++    const next = openTabs[Math.min(idx, openTabs.length - 1)];
++    if (next.type === 'terminal') switchToTerminal(next.id);
++    else if (next.type === 'browser') switchToBrowser(next.project, next.id);
++    else switchToDesktop(next.id);
++  } else {
++    activeTab = null;
++    document.getElementById('desktop-area').style.display = 'none';
++  }
++  renderTabBar();
++}
++
++function drawDesktopFrame(b64) {
++  const canvas = document.getElementById('desktop-canvas');
++  const ctx = canvas.getContext('2d');
++  const img = new Image();
++  img.onload = () => {
++    canvas.width = img.width;
++    canvas.height = img.height;
++    ctx.drawImage(img, 0, 0);
++  };
++  img.src = 'data:image/jpeg;base64,' + b64;
++}
++
++function toggleDesktopReadOnly(sessionId) {
++  desktopTabs[sessionId].readOnly = !desktopTabs[sessionId].readOnly;
++  renderTabBar();
++}
++
+ // === Tab Bar ===
+ function addOpenTab(type, id, project, label) {
+   // Don't duplicate
+@@ -315,7 +437,9 @@ function renderTabBar() {
+     const isActive = activeTab?.type === t.type && activeTab?.id === t.id;
+     const readOnly = t.type === 'terminal'
+       ? (terms[t.id]?.readOnly || false)
+-      : (browserTabs[t.id]?.readOnly || false);
++      : t.type === 'browser'
++        ? (browserTabs[t.id]?.readOnly || false)
++        : (desktopTabs[t.id]?.readOnly || false);
+     const tab = document.createElement('div');
+     tab.className = 'tab' + (isActive ? ' active' : '');
+     tab.innerHTML = `
+@@ -323,14 +447,19 @@ function renderTabBar() {
+       <span class="lock" onclick="event.stopPropagation();toggleReadOnly('${t.type}','${t.id}')" title="${readOnly ? 'Read-only (click to enable interaction)' : 'Interactive (click to lock)'}">${readOnly ? '🔒' : '🔓'}</span>
+       <span class="close" onclick="event.stopPropagation();closeTab('${t.type}','${t.id}','${t.project}')">×</span>
+     `;
+-    tab.onclick = () => t.type === 'terminal' ? switchToTerminal(t.id) : switchToBrowser(t.project, t.id);
++    tab.onclick = () => {
++      if (t.type === 'terminal') switchToTerminal(t.id);
++      else if (t.type === 'browser') switchToBrowser(t.project, t.id);
++      else switchToDesktop(t.id);
++    };
+     el.appendChild(tab);
+   }
+ }
+ 
+ function toggleReadOnly(type, id) {
+   if (type === 'terminal') toggleTerminalReadOnly(id);
+-  else toggleBrowserReadOnly(id);
++  else if (type === 'browser') toggleBrowserReadOnly(id);
++  else toggleDesktopReadOnly(id);
+ }
+ 
+ async function closeTab(type, id, project) {
+@@ -338,10 +467,14 @@ async function closeTab(type, id, project) {
+     sendWS('unsubscribe', {session: id});
+     await rpc('terminal.kill', {session: id});
+     delete terms[id];
+-  } else {
++  } else if (type === 'browser') {
+     sendWS('screencast.stop', {project, tab: id});
+     await rpc('browser.tab.close', {project, tab: id});
+     delete browserTabs[id];
++  } else if (type === 'desktop') {
++    sendWS('desktop.screencast.stop', {session: id});
++    await rpc('desktop.kill', {session: id});
++    delete desktopTabs[id];
+   }
+   // Remove from openTabs
+   const idx = openTabs.findIndex(t => t.type === type && t.id === id);
+@@ -351,11 +484,13 @@ async function closeTab(type, id, project) {
+     if (openTabs.length > 0) {
+       const next = openTabs[Math.min(idx, openTabs.length - 1)];
+       if (next.type === 'terminal') switchToTerminal(next.id);
+-      else switchToBrowser(next.project, next.id);
++      else if (next.type === 'browser') switchToBrowser(next.project, next.id);
++      else switchToDesktop(next.id);
+     } else {
+       activeTab = null;
+       document.getElementById('terminal-area').style.display = 'none';
+       document.getElementById('browser-area').style.display = 'none';
++      document.getElementById('desktop-area').style.display = 'none';
+     }
+   }
+   renderTabBar();
+@@ -400,6 +535,29 @@ document.addEventListener('DOMContentLoaded', () => {
+       sendWS('screencast.type', {project: activeTab.project, tab: activeTab.id, text: e.key});
+     }
+   });
++  // Desktop canvas: click + keyboard → WS desktop.screencast.*
++  const dcanvas = document.getElementById('desktop-canvas');
++  dcanvas.addEventListener('click', (e) => {
++    if (activeTab?.type !== 'desktop') return;
++    if (desktopTabs[activeTab.id]?.readOnly) return;
++    const rect = dcanvas.getBoundingClientRect();
++    const scaleX = dcanvas.width / rect.width;
++    const scaleY = dcanvas.height / rect.height;
++    const x = Math.round((e.clientX - rect.left) * scaleX);
++    const y = Math.round((e.clientY - rect.top) * scaleY);
++    sendWS('desktop.screencast.click', {session: activeTab.id, x, y});
++  });
++  dcanvas.addEventListener('keydown', (e) => {
++    if (activeTab?.type !== 'desktop') return;
++    if (desktopTabs[activeTab.id]?.readOnly) return;
++    e.preventDefault();
++    const keyCodes = {'Enter':13,'Tab':9,'Backspace':8,'Escape':27,'ArrowLeft':37,'ArrowUp':38,'ArrowRight':39,'ArrowDown':40,'Delete':46};
++    if (keyCodes[e.key]) {
++      sendWS('desktop.screencast.key', {session: activeTab.id, keyCode: keyCodes[e.key]});
++    } else if (e.key.length === 1) {
++      sendWS('desktop.screencast.type', {session: activeTab.id, text: e.key});
++    }
++  });
+ });
+ 
+ // === Config Modal ===
+diff --git a/go-orca/internal/server/web/index.html b/go-orca/internal/server/web/index.html
+index f5227079e..efe64bb90 100644
+--- a/go-orca/internal/server/web/index.html
++++ b/go-orca/internal/server/web/index.html
+@@ -61,6 +61,11 @@ body { font-family: -apple-system, 'Segoe UI', sans-serif; background: var(--bg)
+ #url-bar input:focus { border-color: var(--accent); }
+ #url-bar button { background: var(--accent); color: var(--bg); border: none; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 600; }
+ #browser-canvas { flex: 1; display: block; cursor: crosshair; }
++#desktop-area { position: absolute; inset: 0; display: none; flex-direction: column; }
++#desktop-bar { display: flex; padding: 6px; gap: 6px; background: var(--sidebar); border-bottom: 1px solid var(--border); align-items: center; }
++#desktop-bar select { flex: 1; background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 6px 10px; border-radius: 6px; font-size: 13px; outline: none; }
++#desktop-bar button { background: var(--accent); color: var(--bg); border: none; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 600; }
++#desktop-canvas { flex: 1; display: block; cursor: crosshair; }
+ /* Modal */
+ #modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.5); display: none; align-items: center; justify-content: center; z-index: 100; }
+ #modal-overlay.show { display: flex; }
+@@ -101,6 +106,14 @@ body { font-family: -apple-system, 'Segoe UI', sans-serif; background: var(--bg)
+         </div>
+         <canvas id="browser-canvas"></canvas>
+       </div>
++      <div id="desktop-area">
++        <div id="desktop-bar">
++          <select id="desktop-session-select" onchange="switchDesktopSession()"></select>
++          <button onclick="newDesktopSession()" title="New RDP session">+ New</button>
++          <button onclick="killDesktopSession()" title="Kill session">🗑</button>
++        </div>
++        <canvas id="desktop-canvas"></canvas>
++      </div>
+     </div>
+   </div>
+ </div>
+diff --git a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+index 0982a0429..6f2193d16 100644
+--- a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
++++ b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+@@ -73,11 +73,11 @@
+ 
+ ## 10. Web UI Desktop Tab
+ 
+-- [ ] 10.1 Add desktop tab type to `app.js`: `createDesktopTab(desktopId)` — Canvas element + tab header, mirroring browser tab structure
+-- [ ] 10.2 Implement desktop Canvas rendering: `drawDesktopFrame(base64)` — decode JPEG/PNG, draw to Canvas, mirror `drawFrame` from browser tab
+-- [ ] 10.3 Implement desktop click/keyboard WebSocket handlers: send `desktop.screencast.click`/`desktop.screencast.type`/`desktop.screencast.key` on Canvas mouse/keyboard events
+-- [ ] 10.4 Add desktop tab to tab bar UI: "Desktop" button or tab type selector alongside Terminal and Browser
+-- [ ] 10.5 Add desktop session selector in Web UI: dropdown of active desktop sessions from `desktop.list`
++- [x] 10.1 Add desktop tab type to `app.js`: `createDesktopTab(desktopId)` — Canvas element + tab header, mirroring browser tab structure
++- [x] 10.2 Implement desktop Canvas rendering: `drawDesktopFrame(base64)` — decode JPEG/PNG, draw to Canvas, mirror `drawFrame` from browser tab
++- [x] 10.3 Implement desktop click/keyboard WebSocket handlers: send `desktop.screencast.click`/`desktop.screencast.type`/`desktop.screencast.key` on Canvas mouse/keyboard events
++- [x] 10.4 Add desktop tab to tab bar UI: "Desktop" button or tab type selector alongside Terminal and Browser
++- [x] 10.5 Add desktop session selector in Web UI: dropdown of active desktop sessions from `desktop.list`
+ 
+ ## 11. Integration & Testing
+ 
+-- 
+2.53.0.windows.1
+

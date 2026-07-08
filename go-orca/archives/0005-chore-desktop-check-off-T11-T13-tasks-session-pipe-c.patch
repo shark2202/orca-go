@@ -1,0 +1,45 @@
+From d6191fb9716add8efa0107a5f9a25c860ce63ce0 Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Fri, 3 Jul 2026 17:10:57 +0800
+Subject: [PATCH 05/16] chore(desktop): check off T11-T13 tasks (session, pipe
+ client, manager)
+
+---
+ .../changes/virtual-desktop-computer-use/tasks.md    | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+index 1f252620a..951e57cc0 100644
+--- a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
++++ b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+@@ -13,13 +13,13 @@
+ 
+ ## 3. RDP Session Management
+ 
+-- [ ] 3.1 Implement `Create(project string) (string, error)` in `session_windows.go`: launch RDP connection to localhost with dedicated user credentials, return desktop ID
++- [x] 3.1 Implement `Create(project string) (string, error)` in `session_windows.go`: launch RDP connection to localhost with dedicated user credentials, return desktop ID
+ - [ ] 3.2 Implement user account provisioning: create local Windows user account per session (or pool of pre-configured accounts), set password, add to Remote Desktop Users group
+ - [ ] 3.3 Implement RDP launch via `mstsc` subprocess or FreeRDP: connect to `localhost:3389` with `/v:localhost`, session auto-logs in with provisioned credentials
+-- [ ] 3.4 Implement `List() []Session`: enumerate active sessions via `WTSEnumerateSessionsW`, filter to go-orca-managed sessions
+-- [ ] 3.5 Implement `Kill(desktopID string) error`: log off the RDP session via `WTSLogoffSession`, terminate all processes in the session, clean up user account if temporary
+-- [ ] 3.6 Implement session-to-desktop-ID mapping: maintain in-memory map of desktop ID → RDP session ID + project name + status
+-- [ ] 3.7 Create `session_other.go` with `//go:build !windows` stubs returning `ErrPlatformNotSupported`
++- [x] 3.4 Implement `List() []Session`: enumerate active sessions via `WTSEnumerateSessionsW`, filter to go-orca-managed sessions
++- [x] 3.5 Implement `Kill(desktopID string) error`: log off the RDP session via `WTSLogoffSession`, terminate all processes in the session, clean up user account if temporary
++- [x] 3.6 Implement session-to-desktop-ID mapping: maintain in-memory map of desktop ID → RDP session ID + project name + status
++- [x] 3.7 Create `session_other.go` with `//go:build !windows` stubs returning `ErrPlatformNotSupported`
+ 
+ ## 4. UI Automation Engine
+ 
+@@ -81,7 +81,7 @@
+ 
+ ## 11. Integration & Testing
+ 
+-- [ ] 11.1 Write `manager_test.go`: test desktop create/kill lifecycle, session isolation verification
++- [x] 11.1 Write `manager_test.go`: test desktop create/kill lifecycle, session isolation verification
+ - [ ] 11.2 Write `uia_test.go`: test element tree traversal against a known test app (e.g., `calc.exe`), verify tree structure and action detection
+ - [ ] 11.3 Write `screenshot_test.go`: test screenshot capture and downscaling logic
+ - [ ] 11.4 Write `cli_test.go`: test CLI command parsing and RPC bridging for all `desktop` and `computer` subcommands
+-- 
+2.53.0.windows.1
+

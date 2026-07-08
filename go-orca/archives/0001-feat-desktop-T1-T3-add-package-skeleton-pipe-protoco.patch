@@ -1,0 +1,720 @@
+From 7e4f16d522ce37e90358590b70c3cd87b7740806 Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Fri, 3 Jul 2026 13:29:57 +0800
+Subject: [PATCH 01/16] feat(desktop): T1-T3 add package skeleton, pipe
+ protocol, and Win32 interface abstractions
+
+- T1: Add go-ole dep, promote x/sys to direct, create desktop/agent package dirs
+- T2: Implement PipeRequest/PipeResponse/ PipeError and all method params/results
+      with line-delimited JSON Encode/Decode helpers
+- T3: Define WTSSessionAPI/AccountAPI/ProcessInjector/RDPLauncher interfaces
+      (daemon side) and UIAEngine/ScreenCapturer/InputInjector/ProcessLister
+      (agent side), with non-Windows stubs returning ErrPlatformNotSupported
+
+All 13 unit tests pass on Windows; go build ./... succeeds.
+---
+ go-orca/go.mod                                |   3 +-
+ go-orca/go.sum                                |   5 +
+ go-orca/internal/desktop/agent/doc.go         |  12 ++
+ go-orca/internal/desktop/agent/win32_agent.go |  43 +++++
+ go-orca/internal/desktop/doc.go               |   8 +
+ go-orca/internal/desktop/protocol.go          | 179 ++++++++++++++++++
+ go-orca/internal/desktop/protocol_test.go     | 146 ++++++++++++++
+ go-orca/internal/desktop/win32.go             |  49 +++++
+ go-orca/internal/desktop/win32_other.go       |  32 ++++
+ go-orca/internal/desktop/win32_other_test.go  |  33 ++++
+ go-orca/internal/desktop/win32_test.go        |  38 ++++
+ go-orca/internal/desktop/win32_windows.go     |  37 ++++
+ 12 files changed, 584 insertions(+), 1 deletion(-)
+ create mode 100644 go-orca/internal/desktop/agent/doc.go
+ create mode 100644 go-orca/internal/desktop/agent/win32_agent.go
+ create mode 100644 go-orca/internal/desktop/doc.go
+ create mode 100644 go-orca/internal/desktop/protocol.go
+ create mode 100644 go-orca/internal/desktop/protocol_test.go
+ create mode 100644 go-orca/internal/desktop/win32.go
+ create mode 100644 go-orca/internal/desktop/win32_other.go
+ create mode 100644 go-orca/internal/desktop/win32_other_test.go
+ create mode 100644 go-orca/internal/desktop/win32_test.go
+ create mode 100644 go-orca/internal/desktop/win32_windows.go
+
+diff --git a/go-orca/go.mod b/go-orca/go.mod
+index 9103a3510..d9648b26f 100644
+--- a/go-orca/go.mod
++++ b/go-orca/go.mod
+@@ -14,10 +14,11 @@ require (
+ require (
+ 	github.com/chromedp/sysutil v1.1.0 // indirect
+ 	github.com/go-json-experiment/json v0.0.0-20260214004413-d219187c3433 // indirect
++	github.com/go-ole/go-ole v1.3.0 // indirect
+ 	github.com/gobwas/httphead v0.1.0 // indirect
+ 	github.com/gobwas/pool v0.2.1 // indirect
+ 	github.com/gobwas/ws v1.4.0 // indirect
+ 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+ 	github.com/spf13/pflag v1.0.9 // indirect
+-	golang.org/x/sys v0.42.0 // indirect
++	golang.org/x/sys v0.46.0 // indirect
+ )
+diff --git a/go-orca/go.sum b/go-orca/go.sum
+index e6e08322f..63d97f647 100644
+--- a/go-orca/go.sum
++++ b/go-orca/go.sum
+@@ -9,6 +9,8 @@ github.com/creack/pty v1.1.24 h1:bJrF4RRfyJnbTJqzRLHzcGaZK1NeM5kTC9jGgovnR1s=
+ github.com/creack/pty v1.1.24/go.mod h1:08sCNb52WyoAwi2QDyzUCTgcvVFhUzewun7wtTfvcwE=
+ github.com/go-json-experiment/json v0.0.0-20260214004413-d219187c3433 h1:vymEbVwYFP/L05h5TKQxvkXoKxNvTpjxYKdF1Nlwuao=
+ github.com/go-json-experiment/json v0.0.0-20260214004413-d219187c3433/go.mod h1:tphK2c80bpPhMOI4v6bIc2xWywPfbqi1Z06+RcrMkDg=
++github.com/go-ole/go-ole v1.3.0 h1:Dt6ye7+vXGIKZ7Xtk4s6/xVdGDQynvom7xCFEdWr6uE=
++github.com/go-ole/go-ole v1.3.0/go.mod h1:5LS6F96DhAwUc7C+1HLexzMXY1xGRSryjyPPKW6zv78=
+ github.com/gobwas/httphead v0.1.0 h1:exrUm0f4YX0L7EBwZHuCF4GDp8aJfVeBrlLQrs6NqWU=
+ github.com/gobwas/httphead v0.1.0/go.mod h1:O/RXo79gxV8G+RqlR/otEwx4Q36zl9rqC5u12GKvMCM=
+ github.com/gobwas/pool v0.2.1 h1:xfeeEhW7pwmX8nuLVlqbzVc7udMDrwetjEv+TZIz1og=
+@@ -31,7 +33,10 @@ github.com/spf13/cobra v1.10.2/go.mod h1:7C1pvHqHw5A4vrJfjNwvOdzYu0Gml16OCs2GRiT
+ github.com/spf13/pflag v1.0.9 h1:9exaQaMOCwffKiiiYk6/BndUBv+iRViNW+4lEMi0PvY=
+ github.com/spf13/pflag v1.0.9/go.mod h1:McXfInJRrz4CZXVZOBLb0bTZqETkiAhM9Iw0y3An2Bg=
+ go.yaml.in/yaml/v3 v3.0.4/go.mod h1:DhzuOOF2ATzADvBadXxruRBLzYTpT36CKvDb3+aBEFg=
++golang.org/x/sys v0.1.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+ golang.org/x/sys v0.6.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+ golang.org/x/sys v0.42.0 h1:omrd2nAlyT5ESRdCLYdm3+fMfNFE/+Rf4bDIQImRJeo=
+ golang.org/x/sys v0.42.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
++golang.org/x/sys v0.46.0 h1:noSf2Fq6F8DBgS+LysIkx7rIExoNHJsxOAtPp4rthXw=
++golang.org/x/sys v0.46.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
+ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+diff --git a/go-orca/internal/desktop/agent/doc.go b/go-orca/internal/desktop/agent/doc.go
+new file mode 100644
+index 000000000..593e8776e
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/doc.go
+@@ -0,0 +1,12 @@
++// Package agent implements the in-session agent process that runs inside
++// the RDP desktop session. The agent is injected by the daemon via
++// CreateProcessAsUser and communicates with the daemon over a named pipe
++// (\\.\pipe\orca-desktop-<id>) using a line-delimited JSON protocol.
++//
++// The agent owns all Win32/COM data-plane operations:
++// UI Automation (IUIAutomation), screen capture, input injection,
++// and process/window enumeration.
++//
++// Real Win32 implementations are gated behind //go:build windows; non-Windows
++// builds provide stub implementations so the package compiles on all platforms.
++package agent
+diff --git a/go-orca/internal/desktop/agent/win32_agent.go b/go-orca/internal/desktop/agent/win32_agent.go
+new file mode 100644
+index 000000000..550bc55f5
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/win32_agent.go
+@@ -0,0 +1,43 @@
++package agent
++
++import (
++	"github.com/orca/go-orca/internal/desktop"
++)
++
++// UIAEngine abstracts Windows UI Automation (IUIAutomation) operations.
++// All methods must be called from the COM thread (see COMThread).
++type UIAEngine interface {
++	// ListWindows returns top-level windows on the current desktop.
++	ListWindows() ([]desktop.WindowInfo, error)
++	// GetAppState returns direct children of the element identified by runtimeID.
++	GetAppState(runtimeID string) ([]desktop.ElementInfo, error)
++	// ClickElement invokes the element identified by runtimeID.
++	ClickElement(runtimeID string) error
++	// SetValue sets the value of the element identified by runtimeID.
++	SetValue(runtimeID, value string) error
++	// ElementFromPath navigates a path like "窗口名>面板>按钮" and returns the runtimeID.
++	ElementFromPath(path string) (string, error)
++	// AssertFocus returns nil if the element has keyboard focus, error otherwise.
++	AssertFocus(runtimeID string) error
++}
++
++// ScreenCapturer abstracts screen capture operations.
++type ScreenCapturer interface {
++	// Screenshot captures the current screen and returns JPEG-encoded bytes.
++	Screenshot() ([]byte, error)
++}
++
++// InputInjector abstracts input injection (mouse + keyboard).
++type InputInjector interface {
++	Click(x, y int) error
++	TypeText(text string) error
++	PressKey(code int) error
++	Hotkey(keys []int) error
++	Scroll(x, y, dx, dy int) error
++	Drag(x1, y1, x2, y2 int) error
++}
++
++// ProcessLister abstracts process and window enumeration for list-apps.
++type ProcessLister interface {
++	ListApps() ([]desktop.AppInfo, error)
++}
+diff --git a/go-orca/internal/desktop/doc.go b/go-orca/internal/desktop/doc.go
+new file mode 100644
+index 000000000..ac0189d8d
+--- /dev/null
++++ b/go-orca/internal/desktop/doc.go
+@@ -0,0 +1,8 @@
++// Package desktop implements the virtual-desktop lifecycle and computer-use
++// control plane for the daemon side. Phase 1 targets Windows RDP sessions.
++//
++// The Manager owns per-session state (RDP subprocess, injected agent process,
++// named-pipe client) and exposes RPC/WebSocket handlers that mirror the browser
++// package. Real Win32 implementations are gated behind build tags; the package
++// compiles on all platforms with non-Windows builds returning ErrPlatformNotSupported.
++package desktop
+diff --git a/go-orca/internal/desktop/protocol.go b/go-orca/internal/desktop/protocol.go
+new file mode 100644
+index 000000000..ca00e97c1
+--- /dev/null
++++ b/go-orca/internal/desktop/protocol.go
+@@ -0,0 +1,179 @@
++package desktop
++
++import (
++	"encoding/json"
++	"fmt"
++)
++
++// PipeRequest is a line-delimited JSON request sent over the named pipe.
++// Daemon → Agent direction.
++type PipeRequest struct {
++	ID     string          `json:"id"`
++	Method string          `json:"method"`
++	Params json.RawMessage `json:"params"`
++}
++
++// PipeResponse is a line-delimited JSON response sent over the named pipe.
++// Agent → Daemon direction.
++type PipeResponse struct {
++	ID     string          `json:"id"`
++	Result json.RawMessage `json:"result,omitempty"`
++	Error  *PipeError      `json:"error,omitempty"`
++}
++
++// PipeError represents a structured error returned by the agent.
++type PipeError struct {
++	Code    string `json:"code"`
++	Message string `json:"message"`
++}
++
++func (e *PipeError) Error() string {
++	return fmt.Sprintf("%s: %s", e.Code, e.Message)
++}
++
++// -- Method-specific params / result structs --
++
++// ScreenshotParams is the request for the "screenshot" method.
++type ScreenshotParams struct {
++	Quality int `json:"quality"` // 1-100, default 60
++}
++
++// ScreenshotResult is the response for the "screenshot" method.
++type ScreenshotResult struct {
++	Data string `json:"data"` // base64-encoded JPEG
++}
++
++// ClickParams is the request for the "click" method.
++type ClickParams struct {
++	X int `json:"x"`
++	Y int `json:"y"`
++}
++
++// TypeTextParams is the request for the "type-text" method.
++type TypeTextParams struct {
++	Text string `json:"text"`
++}
++
++// PressKeyParams is the request for the "press-key" method.
++type PressKeyParams struct {
++	KeyCode int `json:"key_code"`
++}
++
++// HotkeyParams is the request for the "hotkey" method.
++type HotkeyParams struct {
++	Keys []int `json:"keys"`
++}
++
++// ScrollParams is the request for the "scroll" method.
++type ScrollParams struct {
++	X  int `json:"x"`
++	Y  int `json:"y"`
++	DX int `json:"dx"`
++	DY int `json:"dy"`
++}
++
++// DragParams is the request for the "drag" method.
++type DragParams struct {
++	X1 int `json:"x1"`
++	Y1 int `json:"y1"`
++	X2 int `json:"x2"`
++	Y2 int `json:"y2"`
++}
++
++// SetValueParams is the request for the "set-value" method.
++type SetValueParams struct {
++	RuntimeID string `json:"runtime_id"`
++	Value     string `json:"value"`
++}
++
++// ListWindowsResult is the response for the "list-windows" method.
++type ListWindowsResult struct {
++	Windows []WindowInfo `json:"windows"`
++}
++
++// WindowInfo describes a top-level window.
++type WindowInfo struct {
++	RuntimeID string   `json:"runtime_id"`
++	Name      string   `json:"name"`
++	Class     string   `json:"class"`
++	Type      string   `json:"type"`
++	Rect      [4]int   `json:"rect"` // left, top, right, bottom
++	PID       int      `json:"pid"`
++	Patterns  []string `json:"patterns"`
++	Value     string   `json:"value,omitempty"` // [REDACTED] for sensitive elements
++}
++
++// GetAppStateResult is the response for the "get-app-state" method.
++type GetAppStateResult struct {
++	Elements []ElementInfo `json:"elements"`
++}
++
++// ElementInfo describes a direct child element of a UIA element.
++type ElementInfo struct {
++	RuntimeID string   `json:"runtime_id"`
++	Name      string   `json:"name"`
++	Type      string   `json:"type"`
++	Rect      [4]int   `json:"rect"`
++	Patterns  []string `json:"patterns"`
++	Value     string   `json:"value,omitempty"`
++}
++
++// AppInfo describes a running application.
++type AppInfo struct {
++	PID             int     `json:"pid"`
++	Name            string  `json:"name"`
++	MainWindowTitle string  `json:"main_window_title"`
++	MainHwnd        uintptr `json:"main_hwnd"`
++}
++
++// HeartbeatParams is the request for the "heartbeat" method.
++type HeartbeatParams struct{}
++
++// HeartbeatResult is the response for the "heartbeat" method.
++type HeartbeatResult struct {
++	OK bool `json:"ok"`
++}
++
++// -- Serialization helpers --
++
++// Encode serializes a PipeRequest as a single JSON line with trailing newline.
++func Encode(req PipeRequest) ([]byte, error) {
++	b, err := json.Marshal(req)
++	if err != nil {
++		return nil, fmt.Errorf("encode pipe request: %w", err)
++	}
++	return append(b, '\n'), nil
++}
++
++// Decode deserializes a single JSON line (with trailing newline) into a PipeRequest.
++func Decode(line []byte) (PipeRequest, error) {
++	var req PipeRequest
++	if len(line) > 0 && line[len(line)-1] == '\n' {
++		line = line[:len(line)-1]
++	}
++	if err := json.Unmarshal(line, &req); err != nil {
++		return req, fmt.Errorf("decode pipe request: %w", err)
++	}
++	return req, nil
++}
++
++// EncodeResponse serializes a PipeResponse as a single JSON line with trailing newline.
++func EncodeResponse(resp PipeResponse) ([]byte, error) {
++	b, err := json.Marshal(resp)
++	if err != nil {
++		return nil, fmt.Errorf("encode pipe response: %w", err)
++	}
++	return append(b, '\n'), nil
++}
++
++// DecodeResponse deserializes a single JSON line into a PipeResponse.
++func DecodeResponse(line []byte) (PipeResponse, error) {
++	var resp PipeResponse
++	if len(line) > 0 && line[len(line)-1] == '\n' {
++		line = line[:len(line)-1]
++	}
++	if err := json.Unmarshal(line, &resp); err != nil {
++		return resp, fmt.Errorf("decode pipe response: %w", err)
++	}
++	return resp, nil
++}
+diff --git a/go-orca/internal/desktop/protocol_test.go b/go-orca/internal/desktop/protocol_test.go
+new file mode 100644
+index 000000000..1488e7fba
+--- /dev/null
++++ b/go-orca/internal/desktop/protocol_test.go
+@@ -0,0 +1,146 @@
++package desktop
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++func TestEncodeAppendsNewline(t *testing.T) {
++	req := PipeRequest{ID: "abc", Method: "heartbeat"}
++	out, err := Encode(req)
++	if err != nil {
++		t.Fatalf("Encode: %v", err)
++	}
++	if !strings.HasSuffix(string(out), "\n") {
++		t.Fatalf("expected trailing newline, got %q", out)
++	}
++}
++
++func TestDecodeStripsNewline(t *testing.T) {
++	raw := `{"id":"abc","method":"heartbeat","params":null}` + "\n"
++	req, err := Decode([]byte(raw))
++	if err != nil {
++		t.Fatalf("Decode: %v", err)
++	}
++	if req.ID != "abc" || req.Method != "heartbeat" {
++		t.Fatalf("decoded = %+v, want id=abc method=heartbeat", req)
++	}
++}
++
++func TestEncodeDecodeRoundTrip(t *testing.T) {
++	original := PipeRequest{
++		ID:     "req-1",
++		Method: "click",
++		Params: mustMarshal(t, ClickParams{X: 100, Y: 200}),
++	}
++	encoded, err := Encode(original)
++	if err != nil {
++		t.Fatalf("Encode: %v", err)
++	}
++	decoded, err := Decode(encoded)
++	if err != nil {
++		t.Fatalf("Decode: %v", err)
++	}
++	if decoded.ID != original.ID || decoded.Method != original.Method {
++		t.Fatalf("round-trip mismatch: got %+v", decoded)
++	}
++	var cp ClickParams
++	if err := json.Unmarshal(decoded.Params, &cp); err != nil {
++		t.Fatalf("unmarshal click params: %v", err)
++	}
++	if cp.X != 100 || cp.Y != 200 {
++		t.Fatalf("click params = %+v, want X=100 Y=200", cp)
++	}
++}
++
++func TestDecodeMalformedJSON(t *testing.T) {
++	if _, err := Decode([]byte("not json\n")); err == nil {
++		t.Fatal("expected error for malformed JSON")
++	}
++}
++
++func TestEncodeResponseWithResult(t *testing.T) {
++	resp := PipeResponse{
++		ID:     "req-1",
++		Result: mustMarshal(t, ScreenshotResult{Data: "base64data"}),
++	}
++	out, err := EncodeResponse(resp)
++	if err != nil {
++		t.Fatalf("EncodeResponse: %v", err)
++	}
++	if !strings.HasSuffix(string(out), "\n") {
++		t.Fatalf("expected trailing newline")
++	}
++	decoded, err := DecodeResponse(out)
++	if err != nil {
++		t.Fatalf("DecodeResponse: %v", err)
++	}
++	if decoded.ID != "req-1" {
++		t.Fatalf("id = %q", decoded.ID)
++	}
++	var sr ScreenshotResult
++	if err := json.Unmarshal(decoded.Result, &sr); err != nil {
++		t.Fatalf("unmarshal screenshot result: %v", err)
++	}
++	if sr.Data != "base64data" {
++		t.Fatalf("data = %q", sr.Data)
++	}
++}
++
++func TestEncodeResponseWithError(t *testing.T) {
++	resp := PipeResponse{
++		ID: "req-2",
++		Error: &PipeError{
++			Code:    "app_blocked",
++			Message: "application is blocked",
++		},
++	}
++	out, err := EncodeResponse(resp)
++	if err != nil {
++		t.Fatalf("EncodeResponse: %v", err)
++	}
++	decoded, err := DecodeResponse(out)
++	if err != nil {
++		t.Fatalf("DecodeResponse: %v", err)
++	}
++	if decoded.Error == nil {
++		t.Fatal("expected non-nil error")
++	}
++	if decoded.Error.Code != "app_blocked" {
++		t.Fatalf("code = %q", decoded.Error.Code)
++	}
++}
++
++func TestWindowInfoRedactedValue(t *testing.T) {
++	w := WindowInfo{
++		RuntimeID: "42.123",
++		Name:      "Password",
++		Class:     "Edit",
++		Type:      "Edit",
++		Rect:      [4]int{10, 20, 110, 40},
++		PID:       1234,
++		Patterns:  []string{"ValuePattern"},
++		Value:     "[REDACTED]",
++	}
++	out, err := json.Marshal(w)
++	if err != nil {
++		t.Fatalf("marshal: %v", err)
++	}
++	var decoded WindowInfo
++	if err := json.Unmarshal(out, &decoded); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	if decoded.Value != "[REDACTED]" {
++		t.Fatalf("value = %q, want [REDACTED]", decoded.Value)
++	}
++}
++
++func mustMarshal(t *testing.T, v any) json.RawMessage {
++	t.Helper()
++	b, err := json.Marshal(v)
++	if err != nil {
++		t.Fatalf("marshal: %v", err)
++	}
++	return b
++}
+diff --git a/go-orca/internal/desktop/win32.go b/go-orca/internal/desktop/win32.go
+new file mode 100644
+index 000000000..278ffa9e7
+--- /dev/null
++++ b/go-orca/internal/desktop/win32.go
+@@ -0,0 +1,49 @@
++package desktop
++
++import (
++	"errors"
++	"os"
++)
++
++// ErrPlatformNotSupported is returned by factory functions on non-Windows
++// platforms. It is also returned by Manager.Create on non-Windows.
++var ErrPlatformNotSupported = errors.New("virtual desktop requires Windows")
++
++// Token is a cross-platform handle to a Windows user token.
++// On Windows it wraps syscall.Token; on other platforms it is always zero.
++type Token uintptr
++
++// WTSSession is a snapshot of a Windows Terminal Services session.
++type WTSSession struct {
++	ID    uint32
++	State string
++}
++
++// WTSSessionAPI abstracts Windows Terminal Services operations.
++// Used by Manager to enumerate sessions, query user tokens, and log off.
++type WTSSessionAPI interface {
++	EnumerateSessions() ([]WTSSession, error)
++	QueryUserToken(sessionID uint32) (Token, error)
++	LogoffSession(sessionID uint32) error
++}
++
++// AccountAPI abstracts local Windows user account management.
++type AccountAPI interface {
++	CreateUser(username, password string) error
++	DeleteUser(username string) error
++	AddToUsersGroup(username string) error
++}
++
++// ProcessInjector abstracts creating a process in another user's session.
++type ProcessInjector interface {
++	InjectAsUser(token Token, exePath, cmdline string) (*os.Process, error)
++}
++
++// RDPLauncher abstracts launching an RDP client (wfreerdp.exe).
++type RDPLauncher interface {
++	Launch(user, password string, w, h int, workDir string) (*os.Process, error)
++}
++
++// Factory functions are implemented in platform-specific files.
++// On non-Windows they return nil, ErrPlatformNotSupported.
++// On Windows they return the real implementation.
+diff --git a/go-orca/internal/desktop/win32_other.go b/go-orca/internal/desktop/win32_other.go
+new file mode 100644
+index 000000000..e4d6f808a
+--- /dev/null
++++ b/go-orca/internal/desktop/win32_other.go
+@@ -0,0 +1,32 @@
++//go:build !windows
++
++package desktop
++
++import (
++	"os"
++)
++
++// NewWTSSessionAPI returns a stub that always fails on non-Windows.
++func NewWTSSessionAPI() (WTSSessionAPI, error) {
++	return nil, ErrPlatformNotSupported
++}
++
++// NewAccountAPI returns a stub that always fails on non-Windows.
++func NewAccountAPI() (AccountAPI, error) {
++	return nil, ErrPlatformNotSupported
++}
++
++// NewProcessInjector returns a stub that always fails on non-Windows.
++func NewProcessInjector() (ProcessInjector, error) {
++	return nil, ErrPlatformNotSupported
++}
++
++// NewRDPLauncher returns a stub that always fails on non-Windows.
++func NewRDPLauncher() (RDPLauncher, error) {
++	return nil, ErrPlatformNotSupported
++}
++
++// RecoverOrphans is a no-op on non-Windows.
++func RecoverOrphans() []os.Process {
++	return nil
++}
+diff --git a/go-orca/internal/desktop/win32_other_test.go b/go-orca/internal/desktop/win32_other_test.go
+new file mode 100644
+index 000000000..dbfc03dec
+--- /dev/null
++++ b/go-orca/internal/desktop/win32_other_test.go
+@@ -0,0 +1,33 @@
++//go:build !windows
++
++package desktop
++
++import "testing"
++
++func TestNewWTSSessionAPIReturnsErrorOnNonWindows(t *testing.T) {
++	api, err := NewWTSSessionAPI()
++	if api != nil || err == nil {
++		t.Fatalf("expected nil api + error on non-Windows, got api=%v err=%v", api, err)
++	}
++}
++
++func TestNewAccountAPIReturnsErrorOnNonWindows(t *testing.T) {
++	api, err := NewAccountAPI()
++	if api != nil || err == nil {
++		t.Fatalf("expected nil api + error on non-Windows, got api=%v err=%v", api, err)
++	}
++}
++
++func TestNewProcessInjectorReturnsErrorOnNonWindows(t *testing.T) {
++	api, err := NewProcessInjector()
++	if api != nil || err == nil {
++		t.Fatalf("expected nil api + error on non-Windows, got api=%v err=%v", api, err)
++	}
++}
++
++func TestNewRDPLauncherReturnsErrorOnNonWindows(t *testing.T) {
++	api, err := NewRDPLauncher()
++	if api != nil || err == nil {
++		t.Fatalf("expected nil api + error on non-Windows, got api=%v err=%v", api, err)
++	}
++}
+diff --git a/go-orca/internal/desktop/win32_test.go b/go-orca/internal/desktop/win32_test.go
+new file mode 100644
+index 000000000..57ce055a8
+--- /dev/null
++++ b/go-orca/internal/desktop/win32_test.go
+@@ -0,0 +1,38 @@
++package desktop
++
++import (
++	"errors"
++	"testing"
++)
++
++func TestErrPlatformNotSupported(t *testing.T) {
++	if !errors.Is(ErrPlatformNotSupported, ErrPlatformNotSupported) {
++		t.Fatal("ErrPlatformNotSupported should match itself")
++	}
++	if ErrPlatformNotSupported.Error() == "" {
++		t.Fatal("error message should not be empty")
++	}
++}
++
++func TestWTSSessionAPIInterfaceCompliance(t *testing.T) {
++	var _ WTSSessionAPI = (WTSSessionAPI)(nil)
++}
++
++func TestAccountAPIInterfaceCompliance(t *testing.T) {
++	var _ AccountAPI = (AccountAPI)(nil)
++}
++
++func TestProcessInjectorInterfaceCompliance(t *testing.T) {
++	var _ ProcessInjector = (ProcessInjector)(nil)
++}
++
++func TestRDPLauncherInterfaceCompliance(t *testing.T) {
++	var _ RDPLauncher = (RDPLauncher)(nil)
++}
++
++func TestWTSSessionStructFields(t *testing.T) {
++	s := WTSSession{ID: 1, State: "Active"}
++	if s.ID != 1 || s.State != "Active" {
++		t.Fatalf("WTSSession = %+v", s)
++	}
++}
+diff --git a/go-orca/internal/desktop/win32_windows.go b/go-orca/internal/desktop/win32_windows.go
+new file mode 100644
+index 000000000..0a62238d7
+--- /dev/null
++++ b/go-orca/internal/desktop/win32_windows.go
+@@ -0,0 +1,37 @@
++//go:build windows
++
++package desktop
++
++import (
++	"os"
++)
++
++// NewWTSSessionAPI returns the real WTS implementation on Windows.
++// Real implementation is added in T16 (inject_windows.go).
++func NewWTSSessionAPI() (WTSSessionAPI, error) {
++	return nil, ErrPlatformNotSupported
++}
++
++// NewAccountAPI returns the real account implementation on Windows.
++// Real implementation is added in T15 (account_windows.go).
++func NewAccountAPI() (AccountAPI, error) {
++	return nil, ErrPlatformNotSupported
++}
++
++// NewProcessInjector returns the real process injector on Windows.
++// Real implementation is added in T16 (inject_windows.go).
++func NewProcessInjector() (ProcessInjector, error) {
++	return nil, ErrPlatformNotSupported
++}
++
++// NewRDPLauncher returns the real RDP launcher on Windows.
++// Real implementation is added in T14 (rdp_windows.go).
++func NewRDPLauncher() (RDPLauncher, error) {
++	return nil, ErrPlatformNotSupported
++}
++
++// RecoverOrphans scans for orphaned sessions on Windows.
++// Real implementation is added in T12 (manager_windows.go).
++func RecoverOrphans() []os.Process {
++	return nil
++}
+-- 
+2.53.0.windows.1
+

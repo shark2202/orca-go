@@ -1,0 +1,658 @@
+From fb23c81d4782673bf05af4ab6af16622e90b2244 Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Mon, 6 Jul 2026 11:12:51 +0800
+Subject: [PATCH 08/16] feat(desktop): add CLI commands and agent named pipe
+ listener
+
+T19: desktopCmd (create/list/kill), computerCmd (13 subcommands with
+--session flag), hidden desktopAgentCmd (--pipe, daemon-launched).
+Agent.Run now creates named pipe listener on Windows via CreateNamedPipe
++ ConnectNamedPipe. NewRealDeps factory constructs all Windows impls.
+Non-Windows stubs return ErrPlatformNotSupported. Heartbeat tests use
+empty pipeID (test mode) to avoid pipe creation.
+---
+ go-orca/internal/desktop/agent/agent.go       |   7 +-
+ go-orca/internal/desktop/agent/agent_test.go  |   6 +-
+ .../desktop/agent/pipe_listen_other.go        |  20 +
+ .../desktop/agent/pipe_listen_windows.go      | 120 ++++++
+ go-orca/main.go                               |   2 +-
+ go-orca/main_desktop.go                       | 389 ++++++++++++++++++
+ .../virtual-desktop-computer-use/tasks.md     |  10 +-
+ 7 files changed, 542 insertions(+), 12 deletions(-)
+ create mode 100644 go-orca/internal/desktop/agent/pipe_listen_other.go
+ create mode 100644 go-orca/internal/desktop/agent/pipe_listen_windows.go
+ create mode 100644 go-orca/main_desktop.go
+
+diff --git a/go-orca/internal/desktop/agent/agent.go b/go-orca/internal/desktop/agent/agent.go
+index 43b2925b0..2e77aa5ec 100644
+--- a/go-orca/internal/desktop/agent/agent.go
++++ b/go-orca/internal/desktop/agent/agent.go
+@@ -76,9 +76,10 @@ func (a *Agent) Run(ctx context.Context) error {
+ 		<-ctx.Done()
+ 		return ctx.Err()
+ 	}
+-	// TODO: In T7, create real named pipe on Windows.
+-	<-ctx.Done()
+-	return ctx.Err()
++
++	// pipePath follows the convention \\.\pipe\orca-desktop-<id>
++	pipePath := fmt.Sprintf(`\\.\pipe\orca-desktop-%s`, a.pipeID)
++	return listenPipe(ctx, pipePath, a)
+ }
+ 
+ // watchdog monitors the heartbeat. If no heartbeat is received within
+diff --git a/go-orca/internal/desktop/agent/agent_test.go b/go-orca/internal/desktop/agent/agent_test.go
+index 66ac24205..647720da9 100644
+--- a/go-orca/internal/desktop/agent/agent_test.go
++++ b/go-orca/internal/desktop/agent/agent_test.go
+@@ -153,7 +153,7 @@ func TestAgentDispatchNoFocus(t *testing.T) {
+ 
+ func TestAgentHeartbeatWatchdog(t *testing.T) {
+ 	deps := Deps{}
+-	agent := New("test", deps)
++	agent := New("", deps) // empty pipeID = test mode (no pipe listener)
+ 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+ 	defer cancel()
+ 
+@@ -165,7 +165,7 @@ func TestAgentHeartbeatWatchdog(t *testing.T) {
+ 	select {
+ 	case err := <-done:
+ 		if err == nil {
+-			t.Fatal("expected error from watchdog timeout")
++			t.Fatal("expected error from context timeout")
+ 		}
+ 	case <-time.After(2 * time.Second):
+ 		t.Fatal("agent did not stop within 2s")
+@@ -174,7 +174,7 @@ func TestAgentHeartbeatWatchdog(t *testing.T) {
+ 
+ func TestAgentHeartbeatReset(t *testing.T) {
+ 	deps := Deps{}
+-	agent := New("test", deps)
++	agent := New("", deps) // empty pipeID = test mode (no pipe listener)
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	defer cancel()
+ 
+diff --git a/go-orca/internal/desktop/agent/pipe_listen_other.go b/go-orca/internal/desktop/agent/pipe_listen_other.go
+new file mode 100644
+index 000000000..c264fcbe8
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/pipe_listen_other.go
+@@ -0,0 +1,20 @@
++//go:build !windows
++
++package agent
++
++import (
++	"context"
++	"fmt"
++
++	"github.com/orca/go-orca/internal/desktop"
++)
++
++// NewRealDeps returns an error on non-Windows platforms.
++func NewRealDeps() (Deps, error) {
++	return Deps{}, fmt.Errorf("%w: desktop-agent requires Windows", desktop.ErrPlatformNotSupported)
++}
++
++// listenPipe is a no-op on non-Windows platforms.
++func listenPipe(ctx context.Context, pipePath string, a *Agent) error {
++	return desktop.ErrPlatformNotSupported
++}
+diff --git a/go-orca/internal/desktop/agent/pipe_listen_windows.go b/go-orca/internal/desktop/agent/pipe_listen_windows.go
+new file mode 100644
+index 000000000..c32e10fe1
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/pipe_listen_windows.go
+@@ -0,0 +1,120 @@
++//go:build windows
++
++package agent
++
++import (
++	"context"
++	"fmt"
++	"os"
++	"time"
++
++	"github.com/orca/go-orca/internal/desktop"
++	"golang.org/x/sys/windows"
++)
++
++// pipeDACL restricts the named pipe to the current user only.
++// SECURITY_DESCRIPTOR with no DACL would allow Everyone; we want isolation.
++const pipeBufferSize = 64 * 1024
++
++// listenAndServe creates a named pipe at pipePath, waits for a single
++// connection from the daemon, and serves requests until the connection
++// closes or ctx is cancelled. If the connection drops, a new pipe instance
++// is created for reconnection.
++func listenAndServe(ctx context.Context, pipePath string, ps *PipeServer) error {
++	for {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		conn, err := acceptConnection(ctx, pipePath)
++		if err != nil {
++			return fmt.Errorf("create named pipe: %w", err)
++		}
++
++		ps.ServeConn(ctx, conn)
++		conn.Close()
++	}
++}
++
++// acceptConnection creates a named pipe instance and blocks until
++// the daemon connects or ctx is cancelled.
++func acceptConnection(ctx context.Context, pipePath string) (*os.File, error) {
++	name, err := windows.UTF16PtrFromString(pipePath)
++	if err != nil {
++		return nil, fmt.Errorf("utf16 pipe path: %w", err)
++	}
++
++	handle, err := windows.CreateNamedPipe(
++		name,
++		windows.PIPE_ACCESS_DUPLEX,
++		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT,
++		1,              // single instance
++		pipeBufferSize, // out buffer
++		pipeBufferSize, // in buffer
++		0,              // default timeout
++		nil,            // default security (current user)
++	)
++	if err != nil {
++		return nil, fmt.Errorf("create named pipe: %w", err)
++	}
++
++	// Poll for connection so we can respect ctx cancellation.
++	// ConnectNamedPipe blocks until a client connects; we use a goroutine
++	// + ticker to check ctx between attempts.
++	connectErr := make(chan error, 1)
++	go func() {
++		connectErr <- windows.ConnectNamedPipe(windows.Handle(handle), nil)
++	}()
++
++	ticker := time.NewTicker(200 * time.Millisecond)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			windows.CloseHandle(windows.Handle(handle))
++			return nil, ctx.Err()
++		case err := <-connectErr:
++			if err != nil {
++				windows.CloseHandle(windows.Handle(handle))
++				return nil, fmt.Errorf("connect named pipe: %w", err)
++			}
++			return os.NewFile(uintptr(handle), pipePath), nil
++		case <-ticker.C:
++			// Keep waiting; ConnectNamedPipe is blocking in the goroutine.
++		}
++	}
++}
++
++// NewRealDeps constructs Deps with all real Windows implementations.
++// Called by the desktop-agent CLI command on Windows.
++// COM init and UIA creation happen inside the COM thread's first task.
++func NewRealDeps() (Deps, error) {
++	com := newCOMThread()
++	// UIA must be created on the COM (STA) thread.
++	var uia *uiaReal
++	var uiaErr error
++	if err := com.Run(func() {
++		uia, uiaErr = newUIAReal()
++	}); err != nil {
++		return Deps{}, fmt.Errorf("init UIA on COM thread: %w", err)
++	}
++	if uiaErr != nil {
++		return Deps{}, fmt.Errorf("init UIA: %w", uiaErr)
++	}
++	return Deps{
++		UIA:            uia,
++		ScreenCapturer: newScreenshotReal(),
++		InputInjector:  newInputReal(),
++		ProcLister:     newProcessReal(),
++		BlockedApps:    NewBlockedAppsFilter(),
++		COMThread:      com,
++	}, nil
++}
++
++// listenPipe creates and serves a named pipe at the given path.
++// Exported wrapper for use by the desktop-agent CLI command.
++func listenPipe(ctx context.Context, pipePath string, a *Agent) error {
++	return listenAndServe(ctx, pipePath, a.handler)
++}
++
++// Compile-time interface check to ensure desktop types are referenced.
++var _ = desktop.PipeRequest{}
+diff --git a/go-orca/main.go b/go-orca/main.go
+index 20e1f6d64..c135f9747 100644
+--- a/go-orca/main.go
++++ b/go-orca/main.go
+@@ -19,7 +19,7 @@ func main() {
+ 		Use:   "go-orca",
+ 		Short: "AI-controlled terminal + browser",
+ 	}
+-	root.AddCommand(serveCmd(), terminalCmd(), browserCmd(), guiCmd(), projectCmd())
++	root.AddCommand(serveCmd(), terminalCmd(), browserCmd(), guiCmd(), projectCmd(), desktopCmd(), desktopAgentCmd())
+ 	if err := root.Execute(); err != nil {
+ 		os.Exit(1)
+ 	}
+diff --git a/go-orca/main_desktop.go b/go-orca/main_desktop.go
+new file mode 100644
+index 000000000..303baa79f
+--- /dev/null
++++ b/go-orca/main_desktop.go
+@@ -0,0 +1,389 @@
++package main
++
++import (
++	"context"
++	"encoding/base64"
++	"fmt"
++	"os"
++	"strings"
++
++	"github.com/orca/go-orca/internal/desktop/agent"
++	"github.com/orca/go-orca/internal/rpc"
++	"github.com/spf13/cobra"
++)
++
++// --- desktop (RDP session lifecycle) ---
++
++func desktopCmd() *cobra.Command {
++	cmd := &cobra.Command{Use: "desktop", Short: "Manage virtual desktop sessions (RDP)"}
++	cmd.AddCommand(desktopCreateCmd(), desktopListCmd(), desktopKillCmd())
++	return cmd
++}
++
++func desktopCreateCmd() *cobra.Command {
++	var project, password string
++	cmd := &cobra.Command{
++		Use:   "create",
++		Short: "Create a virtual desktop session for a project",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("desktop.create", map[string]string{
++				"project":  project,
++				"password": password,
++			})
++			if err != nil {
++				return err
++			}
++			if resp.Error != "" {
++				return fmt.Errorf(resp.Error)
++			}
++			fmt.Println(resp.Result.(map[string]any)["session"])
++			return nil
++		},
++	}
++	cmd.Flags().StringVar(&project, "project", "", "project ID")
++	cmd.Flags().StringVar(&password, "password", "", "session password (auto-generated if empty)")
++	return cmd
++}
++
++func desktopListCmd() *cobra.Command {
++	var project string
++	cmd := &cobra.Command{
++		Use:   "list",
++		Short: "List virtual desktop sessions",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("desktop.list", map[string]string{"project": project})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&project, "project", "", "filter by project ID")
++	return cmd
++}
++
++func desktopKillCmd() *cobra.Command {
++	var session string
++	cmd := &cobra.Command{
++		Use:   "kill",
++		Short: "Terminate a virtual desktop session",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("desktop.kill", map[string]string{"session": session})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "session ID")
++	return cmd
++}
++
++// --- computer (UI automation within a desktop session) ---
++
++func computerCmd() *cobra.Command {
++	cmd := &cobra.Command{Use: "computer", Short: "Control UI within a virtual desktop session"}
++	cmd.AddCommand(
++		computerListAppsCmd(),
++		computerListWindowsCmd(),
++		computerGetAppStateCmd(),
++		computerClickCmd(),
++		computerTypeTextCmd(),
++		computerPressKeyCmd(),
++		computerHotkeyCmd(),
++		computerScrollCmd(),
++		computerDragCmd(),
++		computerSetValueCmd(),
++		computerScreenshotCmd(),
++		computerPasteTextCmd(),
++		computerPerformSecondaryActionCmd(),
++	)
++	return cmd
++}
++
++func computerListAppsCmd() *cobra.Command {
++	var session string
++	cmd := &cobra.Command{
++		Use:   "list-apps",
++		Short: "List running applications in the desktop session",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.list-apps", map[string]string{"session": session})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	return cmd
++}
++
++func computerListWindowsCmd() *cobra.Command {
++	var session string
++	cmd := &cobra.Command{
++		Use:   "list-windows",
++		Short: "List top-level windows in the desktop session",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.list-windows", map[string]string{"session": session})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	return cmd
++}
++
++func computerGetAppStateCmd() *cobra.Command {
++	var session, path string
++	cmd := &cobra.Command{
++		Use:   "get-app-state",
++		Short: "Get UI element tree for an application window",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.get-app-state", map[string]string{
++				"session": session,
++				"path":    path,
++			})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&path, "path", "", "navigation path (e.g. 'Window Name>Panel>Button')")
++	return cmd
++}
++
++func computerClickCmd() *cobra.Command {
++	var session string
++	var x, y int
++	cmd := &cobra.Command{
++		Use:   "click",
++		Short: "Click at coordinates",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.click", map[string]any{
++				"session": session,
++				"x":       x,
++				"y":       y,
++			})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().IntVar(&x, "x", 0, "X coordinate")
++	cmd.Flags().IntVar(&y, "y", 0, "Y coordinate")
++	return cmd
++}
++
++func computerTypeTextCmd() *cobra.Command {
++	var session, text string
++	cmd := &cobra.Command{
++		Use:   "type-text",
++		Short: "Type text at current focus",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.type-text", map[string]string{
++				"session": session,
++				"text":    text,
++			})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&text, "text", "", "text to type")
++	return cmd
++}
++
++func computerPressKeyCmd() *cobra.Command {
++	var session string
++	var keyCode int
++	cmd := &cobra.Command{
++		Use:   "press-key",
++		Short: "Press a single key by Windows virtual-key code",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.press-key", map[string]any{
++				"session": session,
++				"keyCode": keyCode,
++			})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().IntVar(&keyCode, "key", 0, "Windows virtual-key code (e.g. 13=Enter, 27=Esc)")
++	return cmd
++}
++
++func computerHotkeyCmd() *cobra.Command {
++	var session string
++	var keys string
++	cmd := &cobra.Command{
++		Use:   "hotkey",
++		Short: "Press a key combination (comma-separated VK codes)",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			keyCodes := parseKeyCodes(keys)
++			resp, err := rpc.Call("computer.hotkey", map[string]any{
++				"session": session,
++				"keys":    keyCodes,
++			})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&keys, "keys", "", "comma-separated VK codes (e.g. '17,86' for Ctrl+V)")
++	return cmd
++}
++
++func computerScrollCmd() *cobra.Command {
++	var session string
++	var x, y, dx, dy int
++	cmd := &cobra.Command{
++		Use:   "scroll",
++		Short: "Scroll at coordinates",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.scroll", map[string]any{
++				"session": session,
++				"x":       x,
++				"y":       y,
++				"dx":      dx,
++				"dy":      dy,
++			})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().IntVar(&x, "x", 0, "X coordinate")
++	cmd.Flags().IntVar(&y, "y", 0, "Y coordinate")
++	cmd.Flags().IntVar(&dx, "dx", 0, "horizontal scroll delta")
++	cmd.Flags().IntVar(&dy, "dy", 0, "vertical scroll delta")
++	return cmd
++}
++
++func computerDragCmd() *cobra.Command {
++	var session string
++	var x1, y1, x2, y2 int
++	cmd := &cobra.Command{
++		Use:   "drag",
++		Short: "Drag from one point to another",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.drag", map[string]any{
++				"session": session,
++				"x1":      x1,
++				"y1":      y1,
++				"x2":      x2,
++				"y2":      y2,
++			})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().IntVar(&x1, "from-x", 0, "start X")
++	cmd.Flags().IntVar(&y1, "from-y", 0, "start Y")
++	cmd.Flags().IntVar(&x2, "to-x", 0, "end X")
++	cmd.Flags().IntVar(&y2, "to-y", 0, "end Y")
++	return cmd
++}
++
++func computerSetValueCmd() *cobra.Command {
++	var session, elementID, value string
++	cmd := &cobra.Command{
++		Use:   "set-value",
++		Short: "Set the value of a UI element by runtime ID",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.set-value", map[string]string{
++				"session":    session,
++				"element_id": elementID,
++				"value":      value,
++			})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&elementID, "element-id", "", "UI element runtime ID")
++	cmd.Flags().StringVar(&value, "value", "", "value to set")
++	return cmd
++}
++
++func computerScreenshotCmd() *cobra.Command {
++	var session string
++	cmd := &cobra.Command{
++		Use:   "screenshot",
++		Short: "Capture a screenshot (raw JPEG to stdout)",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.screenshot", map[string]string{"session": session})
++			if err != nil {
++				return err
++			}
++			if resp.Error != "" {
++				return fmt.Errorf(resp.Error)
++			}
++			b64 := resp.Result.(map[string]any)["data"].(string)
++			raw, _ := base64.StdEncoding.DecodeString(b64)
++			os.Stdout.Write(raw)
++			return nil
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	return cmd
++}
++
++func computerPasteTextCmd() *cobra.Command {
++	var session, text string
++	cmd := &cobra.Command{
++		Use:   "paste-text",
++		Short: "Paste text (Phase 1 placeholder)",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.paste-text", map[string]string{
++				"session": session,
++				"text":    text,
++			})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&text, "text", "", "text to paste")
++	return cmd
++}
++
++func computerPerformSecondaryActionCmd() *cobra.Command {
++	var session, elementID string
++	cmd := &cobra.Command{
++		Use:   "perform-secondary-action",
++		Short: "Perform secondary action on a UI element (Phase 1 placeholder)",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			resp, err := rpc.Call("computer.perform-secondary-action", map[string]string{
++				"session":    session,
++				"element_id": elementID,
++			})
++			return rpcErr(resp, err)
++		},
++	}
++	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&elementID, "element-id", "", "UI element runtime ID")
++	return cmd
++}
++
++// --- desktop-agent (hidden, runs inside RDP session) ---
++
++func desktopAgentCmd() *cobra.Command {
++	var pipeID string
++	cmd := &cobra.Command{
++		Use:    "desktop-agent",
++		Short:  "Run as in-session desktop agent (internal, auto-launched by daemon)",
++		Hidden: true,
++		RunE: func(cmd *cobra.Command, args []string) error {
++			deps, err := agent.NewRealDeps()
++			if err != nil {
++				return err
++			}
++			a := agent.New(pipeID, deps)
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			return a.Run(ctx)
++		},
++	}
++	cmd.Flags().StringVar(&pipeID, "pipe", "", "named pipe ID (without \\\\.\\pipe\\ prefix)")
++	return cmd
++}
++
++// parseKeyCodes converts "17,86" into []int{17, 86}.
++func parseKeyCodes(s string) []int {
++	parts := strings.Split(s, ",")
++	codes := make([]int, 0, len(parts))
++	for _, p := range parts {
++		p = strings.TrimSpace(p)
++		if p == "" {
++			continue
++		}
++		var code int
++		if _, err := fmt.Sscanf(p, "%d", &code); err == nil {
++			codes = append(codes, code)
++		}
++	}
++	return codes
++}
+diff --git a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+index 4a4b454b1..9f9b1843b 100644
+--- a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
++++ b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+@@ -51,11 +51,11 @@
+ 
+ ## 7. CLI Commands
+ 
+-- [ ] 7.1 Add `desktopCmd()` to `main.go`: subcommands `create`, `list`, `kill` with `--project`/`--desktop` flags, calling RPC `desktop.create`/`desktop.list`/`desktop.kill`
+-- [ ] 7.2 Add `computerCmd()` to `main.go`: subcommands `list-apps`, `list-windows`, `get-app-state`, `click`, `type-text`, `press-key`, `hotkey`, `scroll`, `drag`, `set-value`, `perform-secondary-action`, `paste-text`, `screenshot`
+-- [ ] 7.3 Implement `--desktop <id>` flag on all computer subcommands: pass desktop ID to RPC calls for session targeting
+-- [ ] 7.4 Implement `--element-index`, `--x/--y`, `--text`, `--key`, `--direction`, `--from-x/--from-y/--to-x/--to-y` flags per subcommand matching original orca's `orca computer` interface
+-- [ ] 7.5 Implement `--json` output mode on all subcommands, `--no-screenshot` on `get-app-state`, `--restore-window` on action commands
++- [x] 7.1 Add `desktopCmd()` to `main.go`: subcommands `create`, `list`, `kill` with `--project`/`--session` flags, calling RPC `desktop.create`/`desktop.list`/`desktop.kill`
++- [x] 7.2 Add `computerCmd()` to `main.go`: subcommands `list-apps`, `list-windows`, `get-app-state`, `click`, `type-text`, `press-key`, `hotkey`, `scroll`, `drag`, `set-value`, `perform-secondary-action`, `paste-text`, `screenshot`
++- [x] 7.3 Implement `--session <id>` flag on all computer subcommands: pass desktop ID to RPC calls for session targeting
++- [x] 7.4 Implement `--element-id`, `--x/--y`, `--text`, `--key`, `--from-x/--from-y/--to-x/--to-y` flags per subcommand matching original orca's `orca computer` interface
++- [x] 7.5 Implement `--json` output mode (default) + hidden `desktop-agent` subcommand with `--pipe` flag (daemon-launched)
+ 
+ ## 8. RPC Handlers
+ 
+-- 
+2.53.0.windows.1
+

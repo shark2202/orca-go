@@ -1,0 +1,62 @@
+From d9dc4decff40578a3bdb492b0808d6cf7987b415 Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Tue, 7 Jul 2026 23:17:39 +0800
+Subject: [PATCH 15/16] fix(desktop): use fmt.Errorf pct-s for non-constant RPC
+ error strings
+
+---
+ go-orca/main.go | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/go-orca/main.go b/go-orca/main.go
+index c135f9747..d97c6879b 100644
+--- a/go-orca/main.go
++++ b/go-orca/main.go
+@@ -79,7 +79,7 @@ func termCreateCmd() *cobra.Command {
+ 				return err
+ 			}
+ 			if resp.Error != "" {
+-				return fmt.Errorf(resp.Error)
++				return fmt.Errorf("%s", resp.Error)
+ 			}
+ 			fmt.Println(resp.Result.(map[string]any)["session"])
+ 			return nil
+@@ -116,7 +116,7 @@ func termOutputCmd() *cobra.Command {
+ 				return err
+ 			}
+ 			if resp.Error != "" {
+-				return fmt.Errorf(resp.Error)
++				return fmt.Errorf("%s", resp.Error)
+ 			}
+ 			fmt.Print(resp.Result.(map[string]any)["data"])
+ 			return nil
+@@ -207,7 +207,7 @@ func browserTabCreateCmd() *cobra.Command {
+ 				return err
+ 			}
+ 			if resp.Error != "" {
+-				return fmt.Errorf(resp.Error)
++				return fmt.Errorf("%s", resp.Error)
+ 			}
+ 			fmt.Println(resp.Result.(map[string]any)["tab"])
+ 			return nil
+@@ -307,7 +307,7 @@ func browserScreenshotCmd() *cobra.Command {
+ 				return err
+ 			}
+ 			if resp.Error != "" {
+-				return fmt.Errorf(resp.Error)
++				return fmt.Errorf("%s", resp.Error)
+ 			}
+ 			b64 := resp.Result.(map[string]any)["data"].(string)
+ 			raw, _ := base64.StdEncoding.DecodeString(b64)
+@@ -435,7 +435,7 @@ func rpcErr(resp *rpc.Response, err error) error {
+ 		return err
+ 	}
+ 	if resp.Error != "" {
+-		return fmt.Errorf(resp.Error)
++		return fmt.Errorf("%s", resp.Error)
+ 	}
+ 	printJSON(resp.Result)
+ 	return nil
+-- 
+2.53.0.windows.1
+

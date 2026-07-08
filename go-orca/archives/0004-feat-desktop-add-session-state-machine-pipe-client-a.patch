@@ -1,0 +1,1542 @@
+From 1b8b684ddf08a866e8661887fd3017af5ecd149e Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Fri, 3 Jul 2026 17:08:53 +0800
+Subject: [PATCH 04/16] feat(desktop): add session state machine, pipe client,
+ and manager (T11-T13)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+T11: Session struct with state machine (creating→active→degraded→terminated),
+Snapshot() without password leak, setters for processes/pipe/onFrame/WTS ID/dataDir.
+PipeCaller interface for testability.
+
+T13: PipeClient with concurrent request-response ID matching, read/write goroutine
+separation, context-aware timeout. Platform-specific Dial (windows.CreateFile
+with polling, non-windows stub).
+
+T12: Manager mirroring browser.Manager pattern — sync.Map of sessions, Deps
+injection for all Win32 interfaces. Create flow: user account → wfreerdp →
+WTS session poll → token query → agent inject → pipe dial → markActive.
+Full rollback on any failure. Kill with 7-step cleanup. Heartbeat loop
+with 3-strike degraded marking. 32 tests total (17 session + 7 pipe + 8 manager).
+---
+ go-orca/internal/desktop/manager.go           | 333 +++++++++++++++++
+ go-orca/internal/desktop/manager_test.go      | 340 ++++++++++++++++++
+ go-orca/internal/desktop/pipe_client.go       |  94 +++++
+ go-orca/internal/desktop/pipe_client_other.go |  11 +
+ go-orca/internal/desktop/pipe_client_test.go  | 259 +++++++++++++
+ .../internal/desktop/pipe_client_windows.go   |  52 +++
+ go-orca/internal/desktop/session.go           | 148 ++++++++
+ go-orca/internal/desktop/session_test.go      | 213 +++++++++++
+ 8 files changed, 1450 insertions(+)
+ create mode 100644 go-orca/internal/desktop/manager.go
+ create mode 100644 go-orca/internal/desktop/manager_test.go
+ create mode 100644 go-orca/internal/desktop/pipe_client.go
+ create mode 100644 go-orca/internal/desktop/pipe_client_other.go
+ create mode 100644 go-orca/internal/desktop/pipe_client_test.go
+ create mode 100644 go-orca/internal/desktop/pipe_client_windows.go
+ create mode 100644 go-orca/internal/desktop/session.go
+ create mode 100644 go-orca/internal/desktop/session_test.go
+
+diff --git a/go-orca/internal/desktop/manager.go b/go-orca/internal/desktop/manager.go
+new file mode 100644
+index 000000000..9e0ec7592
+--- /dev/null
++++ b/go-orca/internal/desktop/manager.go
+@@ -0,0 +1,333 @@
++package desktop
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sync"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/orca/go-orca/internal/paths"
++)
++
++// pipeDialTimeout is how long the daemon waits for the agent's pipe server
++// to appear after injecting the agent process into the RDP session.
++const pipeDialTimeout = 10 * time.Second
++
++// wtsPollInterval controls how often the daemon polls WTS for a new session.
++const wtsPollInterval = 200 * time.Millisecond
++
++// heartbeatInterval and heartbeatTimeout control the daemon's health check.
++const (
++	heartbeatInterval = 5 * time.Second
++	heartbeatTimeout  = 15 * time.Second
++)
++
++// Deps holds the platform-specific implementations injected into Manager.
++// On non-Windows or before T14-T16, these are nil and Create returns
++// ErrPlatformNotSupported.
++type Deps struct {
++	WTS      WTSSessionAPI
++	Account  AccountAPI
++	Injector ProcessInjector
++	RDP      RDPLauncher
++	PipeDial func(pipePath string, timeout time.Duration) (PipeCaller, error)
++	ExePath  string
++}
++
++// Manager manages virtual desktop sessions, mirroring browser.Manager's pattern.
++type Manager struct {
++	deps     Deps
++	dataDir  string
++	sessions sync.Map // map[string]*Session (ID → session)
++}
++
++// NewManager creates a Manager with the given dependencies.
++func NewManager(deps Deps) *Manager {
++	dir := filepath.Join(paths.Home(), "desktop")
++	os.MkdirAll(dir, 0o755)
++	return &Manager{deps: deps, dataDir: dir}
++}
++
++// SessionCount returns the number of active sessions (for testing).
++func (m *Manager) SessionCount() int {
++	count := 0
++	m.sessions.Range(func(_, _ any) bool { count++; return true })
++	return count
++}
++
++// Create provisions a new RDP desktop session for a project.
++// Flow: create user → start wfreerdp → poll WTS for new session →
++// inject agent → dial pipe → markActive. Any failure rolls back.
++func (m *Manager) Create(project, password string) (string, error) {
++	if m.deps.Account == nil || m.deps.RDP == nil || m.deps.Injector == nil ||
++		m.deps.WTS == nil || m.deps.PipeDial == nil {
++		return "", ErrPlatformNotSupported
++	}
++
++	sessionID := uuid.NewString()
++	shortID := uuid.NewString()[:8]
++	username := "orca-desktop-" + shortID
++
++	if password == "" {
++		password = randomPassword(16)
++	}
++
++	sessionDir := filepath.Join(m.dataDir, sessionID)
++	os.MkdirAll(sessionDir, 0o755)
++
++	pipePath := `\\.\pipe\orca-desktop-` + sessionID
++
++	ctx, cancel := context.WithCancel(context.Background())
++	sess := &Session{
++		ID:        sessionID,
++		Project:   project,
++		User:      username,
++		Password:  password,
++		Status:    StatusCreating,
++		CreatedAt: time.Now(),
++		ctx:       ctx,
++		cancel:    cancel,
++	}
++	sess.setDataDir(sessionDir)
++	sess.setPipePath(pipePath)
++
++	// Snapshot WTS sessions before creating, to detect the new one.
++	before, _ := m.deps.WTS.EnumerateSessions()
++	beforeSet := make(map[uint32]bool, len(before))
++	for _, s := range before {
++		beforeSet[s.ID] = true
++	}
++
++	// Step 1: Create user account.
++	if err := m.deps.Account.CreateUser(username, password); err != nil {
++		cancel()
++		os.RemoveAll(sessionDir)
++		return "", fmt.Errorf("create user: %w", err)
++	}
++	if err := m.deps.Account.AddToUsersGroup(username); err != nil {
++		m.deps.Account.DeleteUser(username)
++		cancel()
++		os.RemoveAll(sessionDir)
++		return "", fmt.Errorf("add to users group: %w", err)
++	}
++
++	// Step 2: Start wfreerdp.
++	rdpProc, err := m.deps.RDP.Launch(username, password, 1920, 1080, sessionDir)
++	if err != nil {
++		m.rollbackUser(username, sessionDir, cancel)
++		return "", fmt.Errorf("rdp launch: %w", err)
++	}
++	sess.setRDPProcess(rdpProc)
++
++	// Step 3: Poll WTS for the new session.
++	wtsSessionID, err := m.waitForWTSSession(beforeSet, pipeDialTimeout)
++	if err != nil {
++		m.rollbackRDP(sess, username, sessionDir, cancel)
++		return "", fmt.Errorf("wait for wts session: %w", err)
++	}
++	sess.setWTSSessionID(wtsSessionID)
++
++	// Step 4: Query user token.
++	token, err := m.deps.WTS.QueryUserToken(wtsSessionID)
++	if err != nil {
++		m.rollbackRDP(sess, username, sessionDir, cancel)
++		return "", fmt.Errorf("query user token: %w", err)
++	}
++
++	// Step 5: Inject agent process.
++	cmdline := fmt.Sprintf("desktop-agent --pipe %s", sessionID)
++	agentProc, err := m.deps.Injector.InjectAsUser(token, m.deps.ExePath, cmdline)
++	if err != nil {
++		m.rollbackRDP(sess, username, sessionDir, cancel)
++		return "", fmt.Errorf("inject agent: %w", err)
++	}
++	sess.setAgentProcess(agentProc)
++
++	// Step 6: Dial agent pipe.
++	pipeClient, err := m.deps.PipeDial(pipePath, pipeDialTimeout)
++	if err != nil {
++		m.rollbackAgent(sess, username, sessionDir, cancel)
++		return "", fmt.Errorf("dial pipe: %w", err)
++	}
++	sess.setPipeClient(pipeClient)
++
++	// Step 7: Mark active and store.
++	if err := sess.markActive(); err != nil {
++		m.rollbackAgent(sess, username, sessionDir, cancel)
++		return "", fmt.Errorf("mark active: %w", err)
++	}
++	m.sessions.Store(sessionID, sess)
++
++	// Step 8: Start heartbeat goroutine.
++	go m.heartbeatLoop(sess)
++
++	return sessionID, nil
++}
++
++// Get retrieves a session by ID.
++func (m *Manager) Get(id string) (*Session, error) {
++	v, ok := m.sessions.Load(id)
++	if !ok {
++		return nil, fmt.Errorf("session not found: %s", id)
++	}
++	return v.(*Session), nil
++}
++
++// List returns snapshots of sessions, optionally filtered by project.
++// An empty project filter returns all sessions.
++func (m *Manager) List(project string) []SessionSnapshot {
++	var list []SessionSnapshot
++	m.sessions.Range(func(_, value any) bool {
++		s := value.(*Session)
++		if project == "" || s.Project == project {
++			list = append(list, s.Snapshot())
++		}
++		return true
++	})
++	return list
++}
++
++// Kill terminates a session and cleans up all resources (design doc §3.3).
++func (m *Manager) Kill(id string) error {
++	v, ok := m.sessions.LoadAndDelete(id)
++	if !ok {
++		return fmt.Errorf("session not found: %s", id)
++	}
++	sess := v.(*Session)
++	sess.cancel()
++
++	// Step 1: Close pipe.
++	if sess.pipeClient != nil {
++		sess.pipeClient.Close()
++	}
++
++	// Step 2: Terminate agent process.
++	if sess.agentProcess != nil {
++		sess.agentProcess.Kill()
++	}
++
++	// Step 3: Terminate RDP process.
++	if sess.rdpProcess != nil {
++		sess.rdpProcess.Kill()
++		sess.rdpProcess.Wait()
++	}
++
++	// Step 4: Logoff WTS session.
++	if m.deps.WTS != nil && sess.wtsSessionID != 0 {
++		m.deps.WTS.LogoffSession(sess.wtsSessionID)
++	}
++
++	// Step 5: Delete user account.
++	if m.deps.Account != nil {
++		m.deps.Account.DeleteUser(sess.User)
++	}
++
++	// Step 6: Clean up data directory.
++	if sess.dataDir != "" {
++		os.RemoveAll(sess.dataDir)
++	}
++
++	// Step 7: Mark terminated.
++	sess.markTerminated()
++
++	return nil
++}
++
++// Recover scans for orphaned sessions on daemon restart (design doc §3.4).
++// Non-Windows or pre-T14-T16: no-op.
++func (m *Manager) Recover() {
++	if m.deps.WTS == nil {
++		return
++	}
++	// Real recovery logic deferred to T14-T16 when WTS API is available.
++}
++
++// heartbeatLoop sends periodic heartbeats. On timeout, marks degraded.
++func (m *Manager) heartbeatLoop(sess *Session) {
++	ticker := time.NewTicker(heartbeatInterval)
++	defer ticker.Stop()
++
++	consecutiveFailures := 0
++
++	for {
++		select {
++		case <-sess.ctx.Done():
++			return
++		case <-ticker.C:
++			ctx, cancel := context.WithTimeout(sess.ctx, heartbeatTimeout)
++			resp, err := sess.pipeClient.Call(ctx, PipeRequest{
++				Method: "heartbeat",
++				Params: MustMarshalJSON(HeartbeatParams{}),
++			})
++			cancel()
++
++			if err != nil || resp.Error != nil {
++				consecutiveFailures++
++				if consecutiveFailures >= 3 {
++					sess.markDegraded()
++				}
++			} else {
++				consecutiveFailures = 0
++				if sess.Status == StatusDegraded {
++					sess.markActive()
++				}
++			}
++		}
++	}
++}
++
++// waitForWTSSession polls WTS until a new session (not in beforeSet) appears.
++func (m *Manager) waitForWTSSession(beforeSet map[uint32]bool, timeout time.Duration) (uint32, error) {
++	deadline := time.Now().Add(timeout)
++	for {
++		sessions, err := m.deps.WTS.EnumerateSessions()
++		if err != nil {
++			return 0, err
++		}
++		for _, s := range sessions {
++			if !beforeSet[s.ID] && s.State == "Active" {
++				return s.ID, nil
++			}
++		}
++		if time.Now().After(deadline) {
++			return 0, errors.New("no new WTS session appeared within timeout")
++		}
++		time.Sleep(wtsPollInterval)
++	}
++}
++
++// --- Rollback helpers ---
++
++func (m *Manager) rollbackUser(username, sessionDir string, cancel context.CancelFunc) {
++	m.deps.Account.DeleteUser(username)
++	os.RemoveAll(sessionDir)
++	cancel()
++}
++
++func (m *Manager) rollbackRDP(sess *Session, username, sessionDir string, cancel context.CancelFunc) {
++	if sess.rdpProcess != nil {
++		sess.rdpProcess.Kill()
++		sess.rdpProcess.Wait()
++	}
++	m.rollbackUser(username, sessionDir, cancel)
++}
++
++func (m *Manager) rollbackAgent(sess *Session, username, sessionDir string, cancel context.CancelFunc) {
++	if sess.agentProcess != nil {
++		sess.agentProcess.Kill()
++	}
++	m.rollbackRDP(sess, username, sessionDir, cancel)
++}
++
++// randomPassword generates a hex-encoded random password of the given length.
++func randomPassword(n int) string {
++	b := make([]byte, n)
++	rand.Read(b)
++	return hex.EncodeToString(b)[:n]
++}
+diff --git a/go-orca/internal/desktop/manager_test.go b/go-orca/internal/desktop/manager_test.go
+new file mode 100644
+index 000000000..a00b63b84
+--- /dev/null
++++ b/go-orca/internal/desktop/manager_test.go
+@@ -0,0 +1,340 @@
++package desktop
++
++import (
++	"errors"
++	"os"
++	"sync"
++	"testing"
++	"time"
++)
++
++// --- Mock implementations ---
++
++type mockAccount struct {
++	mu        sync.Mutex
++	created   []string
++	deleted   []string
++	createErr error
++}
++
++func (m *mockAccount) CreateUser(user, pass string) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.createErr != nil {
++		return m.createErr
++	}
++	m.created = append(m.created, user)
++	return nil
++}
++
++func (m *mockAccount) DeleteUser(user string) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.deleted = append(m.deleted, user)
++	return nil
++}
++
++func (m *mockAccount) AddToUsersGroup(user string) error { return nil }
++
++func (m *mockAccount) deletedUsers() []string {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return append([]string{}, m.deleted...)
++}
++
++type mockRDP struct {
++	err error
++}
++
++func (m *mockRDP) Launch(user, pass string, w, h int, workDir string) (*os.Process, error) {
++	if m.err != nil {
++		return nil, m.err
++	}
++	return nil, nil
++}
++
++type mockInjector struct {
++	err error
++}
++
++func (m *mockInjector) InjectAsUser(token Token, exe, cmdline string) (*os.Process, error) {
++	if m.err != nil {
++		return nil, m.err
++	}
++	return nil, nil
++}
++
++type mockWTS struct {
++	mu          sync.Mutex
++	sessions    []WTSSession
++	queryToken  Token
++	queryErr    error
++	logoffCalls []uint32
++}
++
++func (m *mockWTS) EnumerateSessions() ([]WTSSession, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return append([]WTSSession{}, m.sessions...), nil
++}
++
++func (m *mockWTS) QueryUserToken(sessionID uint32) (Token, error) {
++	if m.queryErr != nil {
++		return 0, m.queryErr
++	}
++	return m.queryToken, nil
++}
++
++func (m *mockWTS) LogoffSession(sessionID uint32) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.logoffCalls = append(m.logoffCalls, sessionID)
++	return nil
++}
++
++func (m *mockWTS) setSessions(s []WTSSession) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.sessions = append([]WTSSession{}, s...)
++}
++
++func (m *mockWTS) logoffCount() int {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return len(m.logoffCalls)
++}
++
++// mockPipeDialFunc returns a PipeDial function that returns a mock pipe caller.
++func mockPipeDialFunc(resp PipeResponse) func(string, time.Duration) (PipeCaller, error) {
++	return func(path string, timeout time.Duration) (PipeCaller, error) {
++		return &mockPipeCaller{resp: resp}, nil
++	}
++}
++
++// mockPipeDialErr returns a PipeDial function that always errors.
++func mockPipeDialErr(err error) func(string, time.Duration) (PipeCaller, error) {
++	return func(path string, timeout time.Duration) (PipeCaller, error) {
++		return nil, err
++	}
++}
++
++func testDeps(ac AccountAPI, rdp RDPLauncher, inj ProcessInjector, wts WTSSessionAPI, dial func(string, time.Duration) (PipeCaller, error)) Deps {
++	return Deps{
++		Account:  ac,
++		RDP:      rdp,
++		Injector: inj,
++		WTS:      wts,
++		PipeDial: dial,
++		ExePath:  "/fake/go-orca",
++	}
++}
++
++func newTestManager(t *testing.T, deps Deps) *Manager {
++	t.Helper()
++	return NewManager(deps)
++}
++
++// --- Tests ---
++
++func TestManagerCreate_Success(t *testing.T) {
++	wts := &mockWTS{}
++	rdp := &mockRDP{}
++	inj := &mockInjector{}
++	ac := &mockAccount{}
++	heartbeatResult := PipeResponse{Result: MustMarshalJSON(HeartbeatResult{OK: true})}
++	deps := testDeps(ac, rdp, inj, wts, mockPipeDialFunc(heartbeatResult))
++
++	var sessionCounter uint32
++	deps.RDP = &mockRDPWrapper{inner: rdp, afterLaunch: func() {
++		sessionCounter++
++		wts.setSessions([]WTSSession{{ID: sessionCounter, State: "Active"}})
++	}}
++
++	mgr := newTestManager(t, deps)
++	id, err := mgr.Create("my-project", "")
++	if err != nil {
++		t.Fatalf("Create: %v", err)
++	}
++	if id == "" {
++		t.Fatal("empty session ID")
++	}
++
++	sess, err := mgr.Get(id)
++	if err != nil {
++		t.Fatalf("Get: %v", err)
++	}
++	if sess.Status != StatusActive {
++		t.Errorf("status = %q, want %q", sess.Status, StatusActive)
++	}
++	if sess.Project != "my-project" {
++		t.Errorf("project = %q, want %q", sess.Project, "my-project")
++	}
++	if sess.User == "" {
++		t.Error("empty user name")
++	}
++}
++
++func TestManagerCreate_AccountError(t *testing.T) {
++	ac := &mockAccount{createErr: errors.New("access denied")}
++	deps := testDeps(ac, &mockRDP{}, &mockInjector{}, &mockWTS{}, mockPipeDialFunc(PipeResponse{}))
++
++	mgr := newTestManager(t, deps)
++	_, err := mgr.Create("proj", "")
++	if err == nil {
++		t.Fatal("expected error from account creation")
++	}
++
++	// No session should be stored
++	if count := mgr.SessionCount(); count != 0 {
++		t.Errorf("session count = %d, want 0", count)
++	}
++}
++
++func TestManagerCreate_PipeDialError_Rollback(t *testing.T) {
++	wts := &mockWTS{}
++	rdp := &mockRDP{}
++	inj := &mockInjector{}
++	ac := &mockAccount{}
++
++	deps := testDeps(ac, rdp, inj, wts, mockPipeDialErr(errors.New("pipe timeout")))
++
++	var sessionCounter uint32
++	deps.RDP = &mockRDPWrapper{inner: rdp, afterLaunch: func() {
++		sessionCounter++
++		wts.setSessions([]WTSSession{{ID: sessionCounter, State: "Active"}})
++	}}
++
++	mgr := newTestManager(t, deps)
++	_, err := mgr.Create("proj", "")
++	if err == nil {
++		t.Fatal("expected error from pipe dial")
++	}
++
++	// Rollback: user should be deleted
++	deleted := ac.deletedUsers()
++	if len(deleted) != 1 {
++		t.Errorf("expected 1 deleted user, got %d", len(deleted))
++	}
++
++	// No session stored
++	if count := mgr.SessionCount(); count != 0 {
++		t.Errorf("session count = %d, want 0", count)
++	}
++}
++
++func TestManagerCreate_NilDeps_Error(t *testing.T) {
++	mgr := NewManager(Deps{})
++	_, err := mgr.Create("proj", "")
++	if !errors.Is(err, ErrPlatformNotSupported) {
++		t.Errorf("error = %v, want ErrPlatformNotSupported", err)
++	}
++}
++
++func TestManagerList(t *testing.T) {
++	wts := &mockWTS{}
++	rdp := &mockRDP{}
++	inj := &mockInjector{}
++	ac := &mockAccount{}
++	heartbeatResult := PipeResponse{Result: MustMarshalJSON(HeartbeatResult{OK: true})}
++	deps := testDeps(ac, rdp, inj, wts, mockPipeDialFunc(heartbeatResult))
++
++	var sessionCounter uint32
++	deps.RDP = &mockRDPWrapper{inner: rdp, afterLaunch: func() {
++		sessionCounter++
++		wts.setSessions([]WTSSession{{ID: sessionCounter, State: "Active"}})
++	}}
++
++	mgr := newTestManager(t, deps)
++
++	id1, _ := mgr.Create("proj-a", "")
++	id2, _ := mgr.Create("proj-b", "")
++
++	list := mgr.List("proj-a")
++	if len(list) != 1 {
++		t.Fatalf("list len = %d, want 1", len(list))
++	}
++	if list[0].ID != id1 {
++		t.Errorf("list[0].ID = %q, want %q", list[0].ID, id1)
++	}
++
++	list = mgr.List("proj-b")
++	if len(list) != 1 {
++		t.Fatalf("list len = %d, want 1", len(list))
++	}
++	if list[0].ID != id2 {
++		t.Errorf("list[0].ID = %q, want %q", list[0].ID, id2)
++	}
++
++	// Empty project filter returns all
++	list = mgr.List("")
++	if len(list) != 2 {
++		t.Errorf("list all len = %d, want 2", len(list))
++	}
++}
++
++func TestManagerGet_NotFound(t *testing.T) {
++	mgr := newTestManager(t, testDeps(&mockAccount{}, &mockRDP{}, &mockInjector{}, &mockWTS{}, mockPipeDialFunc(PipeResponse{})))
++	_, err := mgr.Get("nonexistent")
++	if err == nil {
++		t.Fatal("expected error for nonexistent session")
++	}
++}
++
++func TestManagerKill(t *testing.T) {
++	wts := &mockWTS{}
++	rdp := &mockRDP{}
++	inj := &mockInjector{}
++	ac := &mockAccount{}
++	heartbeatResult := PipeResponse{Result: MustMarshalJSON(HeartbeatResult{OK: true})}
++	deps := testDeps(ac, rdp, inj, wts, mockPipeDialFunc(heartbeatResult))
++
++	deps.RDP = &mockRDPWrapper{inner: rdp, afterLaunch: func() {
++		wts.setSessions([]WTSSession{{ID: 7, State: "Active"}})
++	}}
++
++	mgr := newTestManager(t, deps)
++	id, _ := mgr.Create("proj", "")
++
++	err := mgr.Kill(id)
++	if err != nil {
++		t.Fatalf("Kill: %v", err)
++	}
++
++	// Session removed from map
++	if count := mgr.SessionCount(); count != 0 {
++		t.Errorf("session count after kill = %d, want 0", count)
++	}
++
++	// User deleted
++	deleted := ac.deletedUsers()
++	if len(deleted) != 1 {
++		t.Errorf("expected 1 deleted user, got %d", len(deleted))
++	}
++
++	// WTS logoff called
++	if wts.logoffCount() != 1 {
++		t.Errorf("expected 1 logoff call, got %d", wts.logoffCount())
++	}
++}
++
++func TestManagerKill_NotFound(t *testing.T) {
++	mgr := newTestManager(t, testDeps(&mockAccount{}, &mockRDP{}, &mockInjector{}, &mockWTS{}, mockPipeDialFunc(PipeResponse{})))
++	err := mgr.Kill("nonexistent")
++	if err == nil {
++		t.Fatal("expected error for killing nonexistent session")
++	}
++}
++
++// mockRDPWrapper wraps an RDPLauncher and calls afterLaunch after a successful Launch.
++type mockRDPWrapper struct {
++	inner       RDPLauncher
++	afterLaunch func()
++}
++
++func (w *mockRDPWrapper) Launch(user, pass string, width, height int, workDir string) (*os.Process, error) {
++	p, err := w.inner.Launch(user, pass, width, height, workDir)
++	if err == nil && w.afterLaunch != nil {
++		w.afterLaunch()
++	}
++	return p, err
++}
+diff --git a/go-orca/internal/desktop/pipe_client.go b/go-orca/internal/desktop/pipe_client.go
+new file mode 100644
+index 000000000..e1e082f2b
+--- /dev/null
++++ b/go-orca/internal/desktop/pipe_client.go
+@@ -0,0 +1,94 @@
++package desktop
++
++import (
++	"bufio"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"sync"
++
++	"github.com/google/uuid"
++)
++
++// PipeClient is the daemon-side client that connects to an agent's named pipe.
++// It supports concurrent requests with ID-based response matching.
++type PipeClient struct {
++	conn    io.ReadWriteCloser
++	writeMu sync.Mutex
++	reader  *bufio.Reader
++	pending sync.Map // map[string]chan PipeResponse (request ID → response channel)
++	closed  chan struct{}
++	once    sync.Once
++}
++
++// newPipeClient wraps an existing connection and starts the reader goroutine.
++func newPipeClient(conn io.ReadWriteCloser) *PipeClient {
++	pc := &PipeClient{
++		conn:   conn,
++		reader: bufio.NewReader(conn),
++		closed: make(chan struct{}),
++	}
++	go pc.readLoop()
++	return pc
++}
++
++// Call sends a request and waits for the matching response. If the request
++// has no ID, one is generated. The call honors ctx cancellation and returns
++// an error if the pipe is closed before the response arrives.
++func (pc *PipeClient) Call(ctx context.Context, req PipeRequest) (PipeResponse, error) {
++	if req.ID == "" {
++		req.ID = uuid.NewString()
++	}
++
++	respCh := make(chan PipeResponse, 1)
++	pc.pending.Store(req.ID, respCh)
++	defer pc.pending.Delete(req.ID)
++
++	data, err := Encode(req)
++	if err != nil {
++		return PipeResponse{}, err
++	}
++
++	pc.writeMu.Lock()
++	_, werr := pc.conn.Write(data)
++	pc.writeMu.Unlock()
++	if werr != nil {
++		return PipeResponse{}, fmt.Errorf("pipe write: %w", werr)
++	}
++
++	select {
++	case resp := <-respCh:
++		return resp, nil
++	case <-ctx.Done():
++		return PipeResponse{}, ctx.Err()
++	case <-pc.closed:
++		return PipeResponse{}, errors.New("pipe connection closed")
++	}
++}
++
++// Close shuts down the reader goroutine and closes the underlying connection.
++func (pc *PipeClient) Close() error {
++	pc.once.Do(func() {
++		close(pc.closed)
++		pc.conn.Close()
++	})
++	return nil
++}
++
++func (pc *PipeClient) readLoop() {
++	for {
++		line, err := pc.reader.ReadBytes('\n')
++		if err != nil {
++			pc.Close()
++			return
++		}
++		resp, err := DecodeResponse(line)
++		if err != nil {
++			continue
++		}
++		if v, ok := pc.pending.LoadAndDelete(resp.ID); ok {
++			v.(chan PipeResponse) <- resp
++		}
++	}
++}
+diff --git a/go-orca/internal/desktop/pipe_client_other.go b/go-orca/internal/desktop/pipe_client_other.go
+new file mode 100644
+index 000000000..60185c0c8
+--- /dev/null
++++ b/go-orca/internal/desktop/pipe_client_other.go
+@@ -0,0 +1,11 @@
++//go:build !windows
++
++package desktop
++
++import "time"
++
++// Dial connects to a named pipe. On non-Windows platforms, named pipes
++// are not available; use newPipeClient with a net.Conn for testing.
++func Dial(pipePath string, timeout time.Duration) (*PipeClient, error) {
++	return nil, ErrPlatformNotSupported
++}
+diff --git a/go-orca/internal/desktop/pipe_client_test.go b/go-orca/internal/desktop/pipe_client_test.go
+new file mode 100644
+index 000000000..08218391e
+--- /dev/null
++++ b/go-orca/internal/desktop/pipe_client_test.go
+@@ -0,0 +1,259 @@
++package desktop
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"io"
++	"net"
++	"sync"
++	"testing"
++	"time"
++)
++
++// mockAgent simulates the agent side of a named pipe: reads requests,
++// responds with pre-configured results keyed by method.
++type mockAgent struct {
++	reader *bufio.Reader
++	writer io.Writer
++	done   chan struct{}
++}
++
++func newMockAgent(conn net.Conn) *mockAgent {
++	return &mockAgent{
++		reader: bufio.NewReader(conn),
++		writer: conn,
++		done:   make(chan struct{}),
++	}
++}
++
++// serve reads requests and responds. The handler map maps method→response.
++func (m *mockAgent) serve(handlers map[string]PipeResponse) {
++	go func() {
++		defer close(m.done)
++		for {
++			line, err := m.reader.ReadBytes('\n')
++			if err != nil {
++				return
++			}
++			var req PipeRequest
++			if err := json.Unmarshal(line, &req); err != nil {
++				return
++			}
++			resp, ok := handlers[req.Method]
++			if !ok {
++				resp = PipeResponse{ID: req.ID, Error: &PipeError{Code: "unknown_method", Message: req.Method}}
++			}
++			resp.ID = req.ID
++			out, _ := json.Marshal(resp)
++			m.writer.Write(append(out, '\n'))
++		}
++	}()
++}
++
++func newPipePair(t *testing.T) (*PipeClient, *mockAgent) {
++	t.Helper()
++	c1, c2 := net.Pipe()
++	agent := newMockAgent(c2)
++	pc := newPipeClient(c1)
++	return pc, agent
++}
++
++func TestPipeClientSingleCall(t *testing.T) {
++	pc, agent := newPipePair(t)
++	defer pc.Close()
++
++	result := MustMarshalJSON(HeartbeatResult{OK: true})
++	agent.serve(map[string]PipeResponse{
++		"heartbeat": {Result: result},
++	})
++
++	resp, err := pc.Call(context.Background(), PipeRequest{Method: "heartbeat"})
++	if err != nil {
++		t.Fatalf("Call: %v", err)
++	}
++	if resp.Error != nil {
++		t.Fatalf("pipe error: %v", resp.Error)
++	}
++	var hr HeartbeatResult
++	if err := json.Unmarshal(resp.Result, &hr); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	if !hr.OK {
++		t.Error("heartbeat result OK = false, want true")
++	}
++}
++
++func TestPipeClientIDMatching(t *testing.T) {
++	pc, agent := newPipePair(t)
++	defer pc.Close()
++
++	// Agent echoes back the result with whatever ID it received.
++	agent.serve(map[string]PipeResponse{
++		"screenshot": {Result: MustMarshalJSON(ScreenshotResult{Data: "abc"})},
++		"click":      {Result: MustMarshalJSON(map[string]bool{"ok": true})},
++	})
++
++	var wg sync.WaitGroup
++	for i := 0; i < 5; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			resp, err := pc.Call(context.Background(), PipeRequest{Method: "screenshot"})
++			if err != nil {
++				t.Errorf("Call: %v", err)
++				return
++			}
++			if resp.Error != nil {
++				t.Errorf("pipe error: %v", resp.Error)
++			}
++			var sr ScreenshotResult
++			if err := json.Unmarshal(resp.Result, &sr); err != nil {
++				t.Errorf("unmarshal: %v", err)
++			}
++			if sr.Data != "abc" {
++				t.Errorf("data = %q, want abc", sr.Data)
++			}
++		}()
++	}
++	wg.Wait()
++}
++
++func TestPipeClientConcurrentMixedMethods(t *testing.T) {
++	pc, agent := newPipePair(t)
++	defer pc.Close()
++
++	agent.serve(map[string]PipeResponse{
++		"screenshot": {Result: MustMarshalJSON(ScreenshotResult{Data: "frame"})},
++		"click":      {Result: MustMarshalJSON(map[string]bool{"ok": true})},
++		"type-text":  {Result: MustMarshalJSON(map[string]bool{"ok": true})},
++	})
++
++	var wg sync.WaitGroup
++	methods := []string{"screenshot", "click", "type-text", "screenshot", "click"}
++	for _, m := range methods {
++		wg.Add(1)
++		go func(method string) {
++			defer wg.Done()
++			resp, err := pc.Call(context.Background(), PipeRequest{Method: method})
++			if err != nil {
++				t.Errorf("Call %s: %v", method, err)
++			}
++			if resp.Error != nil {
++				t.Errorf("pipe error %s: %v", method, resp.Error)
++			}
++		}(m)
++	}
++	wg.Wait()
++}
++
++// serveSilent reads requests but never responds, so the caller times out.
++func (m *mockAgent) serveSilent() {
++	go func() {
++		defer close(m.done)
++		for {
++			_, err := m.reader.ReadBytes('\n')
++			if err != nil {
++				return
++			}
++		}
++	}()
++}
++
++func TestPipeClientTimeout(t *testing.T) {
++	pc, agent := newPipePair(t)
++	defer pc.Close()
++
++	// Agent reads but never responds
++	agent.serveSilent()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
++	defer cancel()
++
++	_, err := pc.Call(ctx, PipeRequest{Method: "heartbeat"})
++	if err == nil {
++		t.Fatal("expected timeout error, got nil")
++	}
++}
++
++func TestPipeClientContextCancel(t *testing.T) {
++	pc, agent := newPipePair(t)
++	defer pc.Close()
++
++	agent.serveSilent()
++
++	ctx, cancel := context.WithCancel(context.Background())
++	go func() {
++		time.Sleep(20 * time.Millisecond)
++		cancel()
++	}()
++
++	_, err := pc.Call(ctx, PipeRequest{Method: "heartbeat"})
++	if err == nil {
++		t.Fatal("expected cancel error, got nil")
++	}
++}
++
++func TestPipeClientClosedConnection(t *testing.T) {
++	pc, agent := newPipePair(t)
++
++	agent.serve(map[string]PipeResponse{
++		"heartbeat": {Result: MustMarshalJSON(HeartbeatResult{OK: true})},
++	})
++
++	// First call works
++	_, err := pc.Call(context.Background(), PipeRequest{Method: "heartbeat"})
++	if err != nil {
++		t.Fatalf("first call: %v", err)
++	}
++
++	// Close the underlying connection
++	pc.Close()
++
++	// Second call should fail
++	_, err = pc.Call(context.Background(), PipeRequest{Method: "heartbeat"})
++	if err == nil {
++		t.Fatal("expected error after close, got nil")
++	}
++}
++
++func TestPipeClientGeneratedID(t *testing.T) {
++	pc, agent := newPipePair(t)
++	defer pc.Close()
++
++	var capturedID string
++	var mu sync.Mutex
++	done := make(chan struct{})
++
++	go func() {
++		defer close(done)
++		reader := bufio.NewReader(agent.reader)
++		line, err := reader.ReadBytes('\n')
++		if err != nil {
++			return
++		}
++		var req PipeRequest
++		json.Unmarshal(line, &req)
++		mu.Lock()
++		capturedID = req.ID
++		mu.Unlock()
++		resp := PipeResponse{ID: req.ID, Result: MustMarshalJSON(HeartbeatResult{OK: true})}
++		out, _ := json.Marshal(resp)
++		agent.writer.Write(append(out, '\n'))
++	}()
++
++	resp, err := pc.Call(context.Background(), PipeRequest{Method: "heartbeat"})
++	if err != nil {
++		t.Fatalf("Call: %v", err)
++	}
++	<-done
++
++	mu.Lock()
++	defer mu.Unlock()
++	if capturedID == "" {
++		t.Fatal("agent received empty request ID")
++	}
++	if resp.ID != capturedID {
++		t.Errorf("response ID = %q, want %q", resp.ID, capturedID)
++	}
++}
+diff --git a/go-orca/internal/desktop/pipe_client_windows.go b/go-orca/internal/desktop/pipe_client_windows.go
+new file mode 100644
+index 000000000..f8a190b29
+--- /dev/null
++++ b/go-orca/internal/desktop/pipe_client_windows.go
+@@ -0,0 +1,52 @@
++//go:build windows
++
++package desktop
++
++import (
++	"fmt"
++	"os"
++	"time"
++
++	"golang.org/x/sys/windows"
++)
++
++// Dial connects to a named pipe at pipePath, polling until the pipe appears
++// or timeout expires. The pipe may not exist immediately after agent injection
++// because the agent needs time to start and create the pipe server.
++func Dial(pipePath string, timeout time.Duration) (*PipeClient, error) {
++	deadline := time.Now().Add(timeout)
++	pollInterval := 100 * time.Millisecond
++
++	utf16Path, err := windows.UTF16PtrFromString(pipePath)
++	if err != nil {
++		return nil, fmt.Errorf("pipe path encoding: %w", err)
++	}
++
++	for {
++		handle, err := windows.CreateFile(
++			utf16Path,
++			windows.GENERIC_READ|windows.GENERIC_WRITE,
++			0,
++			nil,
++			windows.OPEN_EXISTING,
++			0,
++			0,
++		)
++		if err == nil {
++			f := os.NewFile(uintptr(handle), pipePath)
++			return newPipeClient(f), nil
++		}
++
++		// ERROR_FILE_NOT_FOUND: pipe not yet created; retry.
++		// ERROR_PIPE_BUSY: server is busy; retry.
++		if err == windows.ERROR_FILE_NOT_FOUND || err == windows.ERROR_PIPE_BUSY {
++			if time.Now().After(deadline) {
++				return nil, fmt.Errorf("pipe %s not available within %s", pipePath, timeout)
++			}
++			time.Sleep(pollInterval)
++			continue
++		}
++
++		return nil, fmt.Errorf("dial pipe %s: %w", pipePath, err)
++	}
++}
+diff --git a/go-orca/internal/desktop/session.go b/go-orca/internal/desktop/session.go
+new file mode 100644
+index 000000000..8dacd43c8
+--- /dev/null
++++ b/go-orca/internal/desktop/session.go
+@@ -0,0 +1,148 @@
++package desktop
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"os"
++	"sync"
++	"time"
++)
++
++// Session status constants.
++const (
++	StatusCreating   = "creating"
++	StatusActive     = "active"
++	StatusDegraded   = "degraded"
++	StatusTerminated = "terminated"
++)
++
++// PipeCaller abstracts the daemon-side pipe client so Session can be tested
++// without a real named pipe connection. PipeClient (T13) implements this.
++type PipeCaller interface {
++	Call(ctx context.Context, req PipeRequest) (PipeResponse, error)
++	Close() error
++}
++
++// Session is the in-memory state of one RDP desktop session.
++type Session struct {
++	ID        string
++	Project   string
++	User      string
++	Password  string
++	Status    string
++	CreatedAt time.Time
++
++	rdpProcess   *os.Process
++	agentProcess *os.Process
++	pipeClient   PipeCaller
++	pipePath     string
++	wtsSessionID uint32
++	dataDir      string
++	onFrame      func(string) // base64 JPEG callback for screencast
++
++	mu     sync.Mutex
++	ctx    context.Context
++	cancel context.CancelFunc
++}
++
++// SessionSnapshot is a serializable view of Session for RPC/list output.
++// It deliberately omits Password.
++type SessionSnapshot struct {
++	ID        string    `json:"id"`
++	Project   string    `json:"project"`
++	User      string    `json:"user"`
++	Password  string    `json:"-"` // always empty, explicit exclusion
++	Status    string    `json:"status"`
++	CreatedAt time.Time `json:"created_at"`
++}
++
++func (s *Session) Snapshot() SessionSnapshot {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return SessionSnapshot{
++		ID:        s.ID,
++		Project:   s.Project,
++		User:      s.User,
++		Password:  "",
++		Status:    s.Status,
++		CreatedAt: s.CreatedAt,
++	}
++}
++
++// Allowed state transitions. Terminal state (terminated) blocks everything.
++func (s *Session) markActive() error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	switch s.Status {
++	case StatusCreating, StatusDegraded:
++		s.Status = StatusActive
++		return nil
++	default:
++		return fmt.Errorf("cannot transition to active from %s", s.Status)
++	}
++}
++
++func (s *Session) markDegraded() error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	switch s.Status {
++	case StatusActive:
++		s.Status = StatusDegraded
++		return nil
++	default:
++		return fmt.Errorf("cannot transition to degraded from %s", s.Status)
++	}
++}
++
++func (s *Session) markTerminated() error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.Status == StatusTerminated {
++		return errors.New("session already terminated")
++	}
++	s.Status = StatusTerminated
++	return nil
++}
++
++func (s *Session) setRDPProcess(p *os.Process) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.rdpProcess = p
++}
++
++func (s *Session) setAgentProcess(p *os.Process) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.agentProcess = p
++}
++
++func (s *Session) setPipeClient(pc PipeCaller) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.pipeClient = pc
++}
++
++func (s *Session) setOnFrame(fn func(string)) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.onFrame = fn
++}
++
++func (s *Session) setWTSSessionID(id uint32) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.wtsSessionID = id
++}
++
++func (s *Session) setDataDir(dir string) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.dataDir = dir
++}
++
++func (s *Session) setPipePath(p string) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.pipePath = p
++}
+diff --git a/go-orca/internal/desktop/session_test.go b/go-orca/internal/desktop/session_test.go
+new file mode 100644
+index 000000000..f4c4c328f
+--- /dev/null
++++ b/go-orca/internal/desktop/session_test.go
+@@ -0,0 +1,213 @@
++package desktop
++
++import (
++	"context"
++	"os"
++	"testing"
++	"time"
++)
++
++func newTestSession() *Session {
++	ctx, cancel := context.WithCancel(context.Background())
++	return &Session{
++		ID:        "test-session-id",
++		Project:   "my-project",
++		User:      "orca-desktop-abc123",
++		Password:  "super-secret-pass",
++		Status:    StatusCreating,
++		CreatedAt: time.Now(),
++		ctx:       ctx,
++		cancel:    cancel,
++	}
++}
++
++func TestSessionMarkActive_FromCreating(t *testing.T) {
++	s := newTestSession()
++	if err := s.markActive(); err != nil {
++		t.Fatalf("markActive from creating: %v", err)
++	}
++	if s.Status != StatusActive {
++		t.Errorf("status = %q, want %q", s.Status, StatusActive)
++	}
++}
++
++func TestSessionMarkActive_FromActive_Error(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusActive
++	if err := s.markActive(); err == nil {
++		t.Error("markActive from active should error")
++	}
++}
++
++func TestSessionMarkDegraded_FromActive(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusActive
++	if err := s.markDegraded(); err != nil {
++		t.Fatalf("markDegraded from active: %v", err)
++	}
++	if s.Status != StatusDegraded {
++		t.Errorf("status = %q, want %q", s.Status, StatusDegraded)
++	}
++}
++
++func TestSessionMarkActive_FromDegraded(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusDegraded
++	if err := s.markActive(); err != nil {
++		t.Fatalf("markActive from degraded: %v", err)
++	}
++	if s.Status != StatusActive {
++		t.Errorf("status = %q, want %q", s.Status, StatusActive)
++	}
++}
++
++func TestSessionMarkTerminated_FromActive(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusActive
++	if err := s.markTerminated(); err != nil {
++		t.Fatalf("markTerminated from active: %v", err)
++	}
++	if s.Status != StatusTerminated {
++		t.Errorf("status = %q, want %q", s.Status, StatusTerminated)
++	}
++}
++
++func TestSessionMarkTerminated_FromDegraded(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusDegraded
++	if err := s.markTerminated(); err != nil {
++		t.Fatalf("markTerminated from degraded: %v", err)
++	}
++	if s.Status != StatusTerminated {
++		t.Errorf("status = %q, want %q", s.Status, StatusTerminated)
++	}
++}
++
++func TestSessionMarkTerminated_FromCreating(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusCreating
++	if err := s.markTerminated(); err != nil {
++		t.Fatalf("markTerminated from creating: %v", err)
++	}
++	if s.Status != StatusTerminated {
++		t.Errorf("status = %q, want %q", s.Status, StatusTerminated)
++	}
++}
++
++func TestSessionMarkActive_FromTerminated_Error(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusTerminated
++	if err := s.markActive(); err == nil {
++		t.Error("markActive from terminated should error")
++	}
++}
++
++func TestSessionMarkDegraded_FromTerminated_Error(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusTerminated
++	if err := s.markDegraded(); err == nil {
++		t.Error("markDegraded from terminated should error")
++	}
++}
++
++func TestSessionMarkTerminated_FromTerminated_Error(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusTerminated
++	if err := s.markTerminated(); err == nil {
++		t.Error("markTerminated from terminated should error")
++	}
++}
++
++func TestSessionMarkDegraded_FromCreating_Error(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusCreating
++	if err := s.markDegraded(); err == nil {
++		t.Error("markDegraded from creating should error")
++	}
++}
++
++func TestSessionSnapshot_NoPasswordLeak(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusActive
++	snap := s.Snapshot()
++	if snap.Password != "" {
++		t.Errorf("snapshot password = %q, want empty", snap.Password)
++	}
++	if snap.User != s.User {
++		t.Errorf("snapshot user = %q, want %q", snap.User, s.User)
++	}
++	if snap.ID != s.ID {
++		t.Errorf("snapshot id = %q, want %q", snap.ID, s.ID)
++	}
++	if snap.Project != s.Project {
++		t.Errorf("snapshot project = %q, want %q", snap.Project, s.Project)
++	}
++	if snap.Status != s.Status {
++		t.Errorf("snapshot status = %q, want %q", snap.Status, s.Status)
++	}
++}
++
++func TestSessionSnapshot_StatusReflectsCurrent(t *testing.T) {
++	s := newTestSession()
++	s.Status = StatusDegraded
++	snap := s.Snapshot()
++	if snap.Status != StatusDegraded {
++		t.Errorf("snapshot status = %q, want %q", snap.Status, StatusDegraded)
++	}
++}
++
++func TestSessionSetProcesses(t *testing.T) {
++	s := newTestSession()
++	rdp := &os.Process{}
++	agent := &os.Process{}
++	s.setRDPProcess(rdp)
++	s.setAgentProcess(agent)
++	if s.rdpProcess != rdp {
++		t.Error("rdpProcess not set")
++	}
++	if s.agentProcess != agent {
++		t.Error("agentProcess not set")
++	}
++}
++
++func TestSessionSetPipeClient(t *testing.T) {
++	s := newTestSession()
++	var pc PipeCaller = &mockPipeCaller{}
++	s.setPipeClient(pc)
++	if s.pipeClient == nil {
++		t.Error("pipeClient not set")
++	}
++}
++
++func TestSessionSetOnFrame(t *testing.T) {
++	s := newTestSession()
++	called := false
++	s.setOnFrame(func(string) { called = true })
++	if s.onFrame == nil {
++		t.Fatal("onFrame not set")
++	}
++	s.onFrame("data")
++	if !called {
++		t.Error("onFrame callback not invoked")
++	}
++}
++
++func TestSessionCancelContext(t *testing.T) {
++	s := newTestSession()
++	s.cancel()
++	if err := s.ctx.Err(); err == nil {
++		t.Error("context should be cancelled")
++	}
++}
++
++// mockPipeCaller implements PipeCaller for testing.
++type mockPipeCaller struct {
++	resp PipeResponse
++	err  error
++}
++
++func (m *mockPipeCaller) Call(_ context.Context, _ PipeRequest) (PipeResponse, error) {
++	return m.resp, m.err
++}
++
++func (m *mockPipeCaller) Close() error { return nil }
+-- 
+2.53.0.windows.1
+

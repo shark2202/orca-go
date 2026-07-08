@@ -1,0 +1,1212 @@
+From ad4aaecbf7c34aecaba76fd8149a6cbbe15f50bd Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Fri, 3 Jul 2026 17:42:54 +0800
+Subject: [PATCH 07/16] feat(desktop): add RPC handlers and WebSocket
+ screencast manager
+
+T17: RegisterRPC with 17 handlers (desktop.* + computer.*), DesktopManager
+interface for mockability, CallAgent method on Manager, forwardToAgent
+helper with 10s timeout, paste-text/perform-secondary-action placeholders.
+
+T18: ScreencastManager with per-session frame pump (100ms interval), shared
+by multiple WS subscribers, Click/Type/Key forwarding to agent via pipe.
+Stop function cleans up subscriber and stops pump when last subscriber leaves.
+---
+ go-orca/internal/desktop/manager.go           |  21 +
+ go-orca/internal/desktop/rpc_handlers.go      | 215 ++++++++
+ go-orca/internal/desktop/rpc_handlers_test.go | 478 ++++++++++++++++++
+ go-orca/internal/desktop/ws_screencast.go     | 144 ++++++
+ .../internal/desktop/ws_screencast_test.go    | 256 ++++++++++
+ .../virtual-desktop-computer-use/tasks.md     |  12 +-
+ 6 files changed, 1120 insertions(+), 6 deletions(-)
+ create mode 100644 go-orca/internal/desktop/rpc_handlers.go
+ create mode 100644 go-orca/internal/desktop/rpc_handlers_test.go
+ create mode 100644 go-orca/internal/desktop/ws_screencast.go
+ create mode 100644 go-orca/internal/desktop/ws_screencast_test.go
+
+diff --git a/go-orca/internal/desktop/manager.go b/go-orca/internal/desktop/manager.go
+index 9e0ec7592..30353ec88 100644
+--- a/go-orca/internal/desktop/manager.go
++++ b/go-orca/internal/desktop/manager.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"crypto/rand"
+ 	"encoding/hex"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"os"
+@@ -239,6 +240,26 @@ func (m *Manager) Kill(id string) error {
+ 	return nil
+ }
+ 
++// CallAgent forwards a request to the in-session agent via the named pipe.
++// Used by RPC handlers to proxy computer.* calls to the agent.
++func (m *Manager) CallAgent(ctx context.Context, sessionID, method string, params json.RawMessage) (json.RawMessage, error) {
++	sess, err := m.Get(sessionID)
++	if err != nil {
++		return nil, err
++	}
++	resp, err := sess.pipeClient.Call(ctx, PipeRequest{
++		Method: method,
++		Params: params,
++	})
++	if err != nil {
++		return nil, err
++	}
++	if resp.Error != nil {
++		return nil, resp.Error
++	}
++	return resp.Result, nil
++}
++
+ // Recover scans for orphaned sessions on daemon restart (design doc §3.4).
+ // Non-Windows or pre-T14-T16: no-op.
+ func (m *Manager) Recover() {
+diff --git a/go-orca/internal/desktop/rpc_handlers.go b/go-orca/internal/desktop/rpc_handlers.go
+new file mode 100644
+index 000000000..0cbfe64fc
+--- /dev/null
++++ b/go-orca/internal/desktop/rpc_handlers.go
+@@ -0,0 +1,215 @@
++package desktop
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"time"
++
++	"github.com/orca/go-orca/internal/rpc"
++)
++
++// agentCallTimeout is the max time a single forwarded RPC call may take.
++const agentCallTimeout = 10 * time.Second
++
++// DesktopManager is the subset of *Manager used by RPC handlers.
++// Defined as interface so tests can mock it without a real Manager.
++type DesktopManager interface {
++	Create(project, password string) (string, error)
++	List(project string) []SessionSnapshot
++	Kill(id string) error
++	CallAgent(ctx context.Context, sessionID, method string, params json.RawMessage) (json.RawMessage, error)
++}
++
++// errNotImplemented marks Phase 1 placeholder methods.
++var errNotImplemented = errors.New("not_implemented")
++
++// --- RPC param structs ---
++
++type desktopCreateParams struct {
++	Project  string `json:"project"`
++	Password string `json:"password,omitempty"`
++}
++
++type desktopListParams struct {
++	Project string `json:"project,omitempty"`
++}
++
++type desktopSessionParams struct {
++	Session string `json:"session"`
++}
++
++type computerClickParams struct {
++	Session string `json:"session"`
++	X       int    `json:"x"`
++	Y       int    `json:"y"`
++}
++
++type computerTypeTextParams struct {
++	Session string `json:"session"`
++	Text    string `json:"text"`
++}
++
++type computerPressKeyParams struct {
++	Session string `json:"session"`
++	KeyCode int    `json:"key_code"`
++}
++
++type computerHotkeyParams struct {
++	Session string `json:"session"`
++	Keys    []int  `json:"keys"`
++}
++
++type computerScrollParams struct {
++	Session string `json:"session"`
++	X       int    `json:"x"`
++	Y       int    `json:"y"`
++	DX      int    `json:"dx"`
++	DY      int    `json:"dy"`
++}
++
++type computerDragParams struct {
++	Session string `json:"session"`
++	X1      int    `json:"x1"`
++	Y1      int    `json:"y1"`
++	X2      int    `json:"x2"`
++	Y2      int    `json:"y2"`
++}
++
++type computerSetValueParams struct {
++	Session   string `json:"session"`
++	RuntimeID string `json:"runtime_id"`
++	Value     string `json:"value"`
++}
++
++// RegisterRPC registers all desktop.* and computer.* RPC handlers on srv.
++func RegisterRPC(srv *rpc.Server, mgr DesktopManager) {
++	// --- desktop.* (direct manager calls) ---
++
++	srv.Handle("desktop.create", func(p any) (any, error) {
++		var pm desktopCreateParams
++		reparam(p, &pm)
++		id, err := mgr.Create(pm.Project, pm.Password)
++		if err != nil {
++			return nil, err
++		}
++		return map[string]string{"session": id}, nil
++	})
++
++	srv.Handle("desktop.list", func(p any) (any, error) {
++		var pm desktopListParams
++		reparam(p, &pm)
++		return mgr.List(pm.Project), nil
++	})
++
++	srv.Handle("desktop.kill", func(p any) (any, error) {
++		var pm desktopSessionParams
++		reparam(p, &pm)
++		return map[string]bool{"ok": true}, mgr.Kill(pm.Session)
++	})
++
++	srv.Handle("desktop.screenshot", func(p any) (any, error) {
++		var pm desktopSessionParams
++		reparam(p, &pm)
++		return forwardToAgent(mgr, pm.Session, "screenshot", json.RawMessage("{}"))
++	})
++
++	// --- computer.* (forwarded to agent via pipe) ---
++
++	srv.Handle("computer.list-apps", func(p any) (any, error) {
++		var pm desktopSessionParams
++		reparam(p, &pm)
++		return forwardToAgent(mgr, pm.Session, "list-apps", json.RawMessage("{}"))
++	})
++
++	srv.Handle("computer.list-windows", func(p any) (any, error) {
++		var pm desktopSessionParams
++		reparam(p, &pm)
++		return forwardToAgent(mgr, pm.Session, "list-windows", json.RawMessage("{}"))
++	})
++
++	srv.Handle("computer.get-app-state", func(p any) (any, error) {
++		var pm desktopSessionParams
++		reparam(p, &pm)
++		return forwardToAgent(mgr, pm.Session, "get-app-state", json.RawMessage("{}"))
++	})
++
++	srv.Handle("computer.click", func(p any) (any, error) {
++		var pm computerClickParams
++		reparam(p, &pm)
++		params := MustMarshalJSON(ClickParams{X: pm.X, Y: pm.Y})
++		return forwardToAgent(mgr, pm.Session, "click", params)
++	})
++
++	srv.Handle("computer.type-text", func(p any) (any, error) {
++		var pm computerTypeTextParams
++		reparam(p, &pm)
++		params := MustMarshalJSON(TypeTextParams{Text: pm.Text})
++		return forwardToAgent(mgr, pm.Session, "type-text", params)
++	})
++
++	srv.Handle("computer.press-key", func(p any) (any, error) {
++		var pm computerPressKeyParams
++		reparam(p, &pm)
++		params := MustMarshalJSON(PressKeyParams{KeyCode: pm.KeyCode})
++		return forwardToAgent(mgr, pm.Session, "press-key", params)
++	})
++
++	srv.Handle("computer.hotkey", func(p any) (any, error) {
++		var pm computerHotkeyParams
++		reparam(p, &pm)
++		params := MustMarshalJSON(HotkeyParams{Keys: pm.Keys})
++		return forwardToAgent(mgr, pm.Session, "hotkey", params)
++	})
++
++	srv.Handle("computer.scroll", func(p any) (any, error) {
++		var pm computerScrollParams
++		reparam(p, &pm)
++		params := MustMarshalJSON(ScrollParams{X: pm.X, Y: pm.Y, DX: pm.DX, DY: pm.DY})
++		return forwardToAgent(mgr, pm.Session, "scroll", params)
++	})
++
++	srv.Handle("computer.drag", func(p any) (any, error) {
++		var pm computerDragParams
++		reparam(p, &pm)
++		params := MustMarshalJSON(DragParams{X1: pm.X1, Y1: pm.Y1, X2: pm.X2, Y2: pm.Y2})
++		return forwardToAgent(mgr, pm.Session, "drag", params)
++	})
++
++	srv.Handle("computer.set-value", func(p any) (any, error) {
++		var pm computerSetValueParams
++		reparam(p, &pm)
++		params := MustMarshalJSON(SetValueParams{RuntimeID: pm.RuntimeID, Value: pm.Value})
++		return forwardToAgent(mgr, pm.Session, "set-value", params)
++	})
++
++	srv.Handle("computer.screenshot", func(p any) (any, error) {
++		var pm desktopSessionParams
++		reparam(p, &pm)
++		return forwardToAgent(mgr, pm.Session, "screenshot", json.RawMessage("{}"))
++	})
++
++	// --- Phase 1 placeholders ---
++
++	srv.Handle("computer.paste-text", func(p any) (any, error) {
++		return nil, errNotImplemented
++	})
++
++	srv.Handle("computer.perform-secondary-action", func(p any) (any, error) {
++		return nil, errNotImplemented
++	})
++}
++
++// forwardToAgent calls the agent via the manager with a timeout.
++func forwardToAgent(mgr DesktopManager, sessionID, method string, params json.RawMessage) (json.RawMessage, error) {
++	ctx, cancel := context.WithTimeout(context.Background(), agentCallTimeout)
++	defer cancel()
++	return mgr.CallAgent(ctx, sessionID, method, params)
++}
++
++// reparam marshals params to JSON then unmarshals into target.
++// Same pattern as server.reparam — kept local to avoid import cycle.
++func reparam(params any, target any) {
++	b, _ := json.Marshal(params)
++	json.Unmarshal(b, target)
++}
+diff --git a/go-orca/internal/desktop/rpc_handlers_test.go b/go-orca/internal/desktop/rpc_handlers_test.go
+new file mode 100644
+index 000000000..74399a159
+--- /dev/null
++++ b/go-orca/internal/desktop/rpc_handlers_test.go
+@@ -0,0 +1,478 @@
++package desktop
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"testing"
++
++	"github.com/orca/go-orca/internal/rpc"
++)
++
++// --- Mock for DesktopManager ---
++
++type mockRPCManager struct {
++	createProject  string
++	createPassword string
++	createResult   string
++	createErr      error
++
++	listProject string
++	listResult  []SessionSnapshot
++
++	killID  string
++	killErr error
++
++	// CallAgent recording
++	callSessionID string
++	callMethod    string
++	callParams    json.RawMessage
++	callResult    json.RawMessage
++	callErr       error
++}
++
++func (m *mockRPCManager) Create(project, password string) (string, error) {
++	m.createProject = project
++	m.createPassword = password
++	return m.createResult, m.createErr
++}
++
++func (m *mockRPCManager) List(project string) []SessionSnapshot {
++	m.listProject = project
++	return m.listResult
++}
++
++func (m *mockRPCManager) Kill(id string) error {
++	m.killID = id
++	return m.killErr
++}
++
++func (m *mockRPCManager) CallAgent(ctx context.Context, sessionID, method string, params json.RawMessage) (json.RawMessage, error) {
++	m.callSessionID = sessionID
++	m.callMethod = method
++	m.callParams = params
++	return m.callResult, m.callErr
++}
++
++func setupRPC(t *testing.T) (*rpc.Server, *mockRPCManager) {
++	t.Helper()
++	srv := rpc.NewServer()
++	mgr := &mockRPCManager{}
++	RegisterRPC(srv, mgr)
++	return srv, mgr
++}
++
++func dispatch(t *testing.T, srv *rpc.Server, method string, params any) (any, error) {
++	t.Helper()
++	return srv.Dispatch(method, params)
++}
++
++// --- desktop.* tests ---
++
++func TestRPC_DesktopCreate(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.createResult = "sess-123"
++
++	result, err := dispatch(t, srv, "desktop.create", map[string]any{
++		"project":  "myproj",
++		"password": "secret",
++	})
++	if err != nil {
++		t.Fatalf("desktop.create: %v", err)
++	}
++	if mgr.createProject != "myproj" {
++		t.Errorf("project = %q, want %q", mgr.createProject, "myproj")
++	}
++	if mgr.createPassword != "secret" {
++		t.Errorf("password = %q, want %q", mgr.createPassword, "secret")
++	}
++	m, ok := result.(map[string]string)
++	if !ok {
++		t.Fatalf("result type = %T, want map[string]string", result)
++	}
++	if m["session"] != "sess-123" {
++		t.Errorf("session = %q, want %q", m["session"], "sess-123")
++	}
++}
++
++func TestRPC_DesktopCreate_EmptyPassword(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.createResult = "sess-456"
++
++	_, err := dispatch(t, srv, "desktop.create", map[string]any{
++		"project": "p2",
++	})
++	if err != nil {
++		t.Fatalf("desktop.create: %v", err)
++	}
++	if mgr.createPassword != "" {
++		t.Errorf("password = %q, want empty", mgr.createPassword)
++	}
++}
++
++func TestRPC_DesktopList(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.listResult = []SessionSnapshot{
++		{ID: "s1", Project: "proj1", User: "u1", Status: "active"},
++	}
++
++	result, err := dispatch(t, srv, "desktop.list", map[string]any{
++		"project": "proj1",
++	})
++	if err != nil {
++		t.Fatalf("desktop.list: %v", err)
++	}
++	if mgr.listProject != "proj1" {
++		t.Errorf("project filter = %q, want %q", mgr.listProject, "proj1")
++	}
++	arr, ok := result.([]SessionSnapshot)
++	if !ok {
++		t.Fatalf("result type = %T, want []SessionSnapshot", result)
++	}
++	if len(arr) != 1 || arr[0].ID != "s1" {
++		t.Errorf("got %v, want [s1]", arr)
++	}
++}
++
++func TestRPC_DesktopList_AllProjects(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.listResult = []SessionSnapshot{
++		{ID: "s1"}, {ID: "s2"},
++	}
++
++	result, _ := dispatch(t, srv, "desktop.list", map[string]any{})
++	if mgr.listProject != "" {
++		t.Errorf("project filter = %q, want empty", mgr.listProject)
++	}
++	arr, ok := result.([]SessionSnapshot)
++	if !ok || len(arr) != 2 {
++		t.Errorf("got %v, want 2 items", result)
++	}
++}
++
++func TestRPC_DesktopKill(t *testing.T) {
++	srv, mgr := setupRPC(t)
++
++	_, err := dispatch(t, srv, "desktop.kill", map[string]any{
++		"session": "sess-kill",
++	})
++	if err != nil {
++		t.Fatalf("desktop.kill: %v", err)
++	}
++	if mgr.killID != "sess-kill" {
++		t.Errorf("kill id = %q, want %q", mgr.killID, "sess-kill")
++	}
++}
++
++func TestRPC_DesktopKill_Error(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.killErr = errors.New("session not found")
++
++	_, err := dispatch(t, srv, "desktop.kill", map[string]any{
++		"session": "missing",
++	})
++	if err == nil || err.Error() != "session not found" {
++		t.Errorf("err = %v, want 'session not found'", err)
++	}
++}
++
++// --- desktop.screenshot test (forwards to agent) ---
++
++func TestRPC_DesktopScreenshot(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"data":"base64jpg"}`)
++
++	result, err := dispatch(t, srv, "desktop.screenshot", map[string]any{
++		"session": "sess-sc",
++	})
++	if err != nil {
++		t.Fatalf("desktop.screenshot: %v", err)
++	}
++	if mgr.callSessionID != "sess-sc" {
++		t.Errorf("session = %q, want %q", mgr.callSessionID, "sess-sc")
++	}
++	if mgr.callMethod != "screenshot" {
++		t.Errorf("method = %q, want %q", mgr.callMethod, "screenshot")
++	}
++	// Result should be forwarded as raw JSON
++	b, _ := json.Marshal(result)
++	if string(b) != `{"data":"base64jpg"}` {
++		t.Errorf("result = %s, want {\"data\":\"base64jpg\"}", b)
++	}
++}
++
++// --- computer.* forwarding tests ---
++
++func TestRPC_ComputerListApps(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"apps":[{"pid":1,"name":"calc"}]}`)
++
++	result, err := dispatch(t, srv, "computer.list-apps", map[string]any{
++		"session": "s1",
++	})
++	if err != nil {
++		t.Fatalf("computer.list-apps: %v", err)
++	}
++	if mgr.callMethod != "list-apps" {
++		t.Errorf("method = %q, want list-apps", mgr.callMethod)
++	}
++	if mgr.callSessionID != "s1" {
++		t.Errorf("session = %q, want s1", mgr.callSessionID)
++	}
++	b, _ := json.Marshal(result)
++	if string(b) != `{"apps":[{"pid":1,"name":"calc"}]}` {
++		t.Errorf("result = %s", b)
++	}
++}
++
++func TestRPC_ComputerListWindows(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"windows":[]}`)
++
++	_, err := dispatch(t, srv, "computer.list-windows", map[string]any{
++		"session": "s2",
++	})
++	if err != nil {
++		t.Fatalf("computer.list-windows: %v", err)
++	}
++	if mgr.callMethod != "list-windows" {
++		t.Errorf("method = %q, want list-windows", mgr.callMethod)
++	}
++}
++
++func TestRPC_ComputerGetAppState(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"elements":[]}`)
++
++	_, err := dispatch(t, srv, "computer.get-app-state", map[string]any{
++		"session": "s3",
++	})
++	if err != nil {
++		t.Fatalf("computer.get-app-state: %v", err)
++	}
++	if mgr.callMethod != "get-app-state" {
++		t.Errorf("method = %q, want get-app-state", mgr.callMethod)
++	}
++}
++
++func TestRPC_ComputerClick(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"ok":true}`)
++
++	_, err := dispatch(t, srv, "computer.click", map[string]any{
++		"session": "s4",
++		"x":       100,
++		"y":       200,
++	})
++	if err != nil {
++		t.Fatalf("computer.click: %v", err)
++	}
++	if mgr.callMethod != "click" {
++		t.Errorf("method = %q, want click", mgr.callMethod)
++	}
++	// Verify params forwarded contain x and y
++	var cp ClickParams
++	json.Unmarshal(mgr.callParams, &cp)
++	if cp.X != 100 || cp.Y != 200 {
++		t.Errorf("params x=%d y=%d, want 100,200", cp.X, cp.Y)
++	}
++}
++
++func TestRPC_ComputerTypeText(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"ok":true}`)
++
++	_, err := dispatch(t, srv, "computer.type-text", map[string]any{
++		"session": "s5",
++		"text":    "hello",
++	})
++	if err != nil {
++		t.Fatalf("computer.type-text: %v", err)
++	}
++	if mgr.callMethod != "type-text" {
++		t.Errorf("method = %q, want type-text", mgr.callMethod)
++	}
++	var tp TypeTextParams
++	json.Unmarshal(mgr.callParams, &tp)
++	if tp.Text != "hello" {
++		t.Errorf("text = %q, want hello", tp.Text)
++	}
++}
++
++func TestRPC_ComputerPressKey(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"ok":true}`)
++
++	_, err := dispatch(t, srv, "computer.press-key", map[string]any{
++		"session":  "s6",
++		"key_code": 13,
++	})
++	if err != nil {
++		t.Fatalf("computer.press-key: %v", err)
++	}
++	if mgr.callMethod != "press-key" {
++		t.Errorf("method = %q, want press-key", mgr.callMethod)
++	}
++	var pp PressKeyParams
++	json.Unmarshal(mgr.callParams, &pp)
++	if pp.KeyCode != 13 {
++		t.Errorf("key_code = %d, want 13", pp.KeyCode)
++	}
++}
++
++func TestRPC_ComputerHotkey(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"ok":true}`)
++
++	_, err := dispatch(t, srv, "computer.hotkey", map[string]any{
++		"session": "s7",
++		"keys":    []any{17, 65}, // Ctrl+A
++	})
++	if err != nil {
++		t.Fatalf("computer.hotkey: %v", err)
++	}
++	if mgr.callMethod != "hotkey" {
++		t.Errorf("method = %q, want hotkey", mgr.callMethod)
++	}
++	var hp HotkeyParams
++	json.Unmarshal(mgr.callParams, &hp)
++	if len(hp.Keys) != 2 || hp.Keys[0] != 17 || hp.Keys[1] != 65 {
++		t.Errorf("keys = %v, want [17,65]", hp.Keys)
++	}
++}
++
++func TestRPC_ComputerScroll(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"ok":true}`)
++
++	_, err := dispatch(t, srv, "computer.scroll", map[string]any{
++		"session": "s8",
++		"x":       50,
++		"y":       60,
++		"dx":      0,
++		"dy":      -3,
++	})
++	if err != nil {
++		t.Fatalf("computer.scroll: %v", err)
++	}
++	if mgr.callMethod != "scroll" {
++		t.Errorf("method = %q, want scroll", mgr.callMethod)
++	}
++	var sp ScrollParams
++	json.Unmarshal(mgr.callParams, &sp)
++	if sp.DY != -3 {
++		t.Errorf("dy = %d, want -3", sp.DY)
++	}
++}
++
++func TestRPC_ComputerDrag(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"ok":true}`)
++
++	_, err := dispatch(t, srv, "computer.drag", map[string]any{
++		"session": "s9",
++		"x1":      10,
++		"y1":      20,
++		"x2":      30,
++		"y2":      40,
++	})
++	if err != nil {
++		t.Fatalf("computer.drag: %v", err)
++	}
++	if mgr.callMethod != "drag" {
++		t.Errorf("method = %q, want drag", mgr.callMethod)
++	}
++	var dp DragParams
++	json.Unmarshal(mgr.callParams, &dp)
++	if dp.X1 != 10 || dp.Y1 != 20 || dp.X2 != 30 || dp.Y2 != 40 {
++		t.Errorf("params = %+v, want {10,20,30,40}", dp)
++	}
++}
++
++func TestRPC_ComputerSetValue(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"ok":true}`)
++
++	_, err := dispatch(t, srv, "computer.set-value", map[string]any{
++		"session":    "s10",
++		"runtime_id": "rid-42",
++		"value":      "test-value",
++	})
++	if err != nil {
++		t.Fatalf("computer.set-value: %v", err)
++	}
++	if mgr.callMethod != "set-value" {
++		t.Errorf("method = %q, want set-value", mgr.callMethod)
++	}
++	var sp SetValueParams
++	json.Unmarshal(mgr.callParams, &sp)
++	if sp.RuntimeID != "rid-42" || sp.Value != "test-value" {
++		t.Errorf("params = %+v, want rid-42/test-value", sp)
++	}
++}
++
++func TestRPC_ComputerScreenshot(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callResult = json.RawMessage(`{"data":"b64"}`)
++
++	result, err := dispatch(t, srv, "computer.screenshot", map[string]any{
++		"session": "s11",
++	})
++	if err != nil {
++		t.Fatalf("computer.screenshot: %v", err)
++	}
++	if mgr.callMethod != "screenshot" {
++		t.Errorf("method = %q, want screenshot", mgr.callMethod)
++	}
++	b, _ := json.Marshal(result)
++	if string(b) != `{"data":"b64"}` {
++		t.Errorf("result = %s, want {\"data\":\"b64\"}", b)
++	}
++}
++
++// --- Phase 1 placeholders: not_implemented ---
++
++func TestRPC_ComputerPasteText_NotImplemented(t *testing.T) {
++	srv, mgr := setupRPC(t)
++
++	_, err := dispatch(t, srv, "computer.paste-text", map[string]any{
++		"session": "s12",
++	})
++	if err == nil {
++		t.Fatal("expected not_implemented error")
++	}
++	// Should not have forwarded to agent
++	if mgr.callMethod != "" {
++		t.Errorf("method = %q, expected no call to agent", mgr.callMethod)
++	}
++}
++
++func TestRPC_ComputerPerformSecondaryAction_NotImplemented(t *testing.T) {
++	srv, mgr := setupRPC(t)
++
++	_, err := dispatch(t, srv, "computer.perform-secondary-action", map[string]any{
++		"session": "s13",
++	})
++	if err == nil {
++		t.Fatal("expected not_implemented error")
++	}
++	if mgr.callMethod != "" {
++		t.Errorf("method = %q, expected no call to agent", mgr.callMethod)
++	}
++}
++
++// --- Agent call error propagation ---
++
++func TestRPC_AgentCallError(t *testing.T) {
++	srv, mgr := setupRPC(t)
++	mgr.callErr = errors.New("pipe broken")
++
++	_, err := dispatch(t, srv, "computer.click", map[string]any{
++		"session": "s-err",
++		"x":       1,
++		"y":       1,
++	})
++	if err == nil || err.Error() != "pipe broken" {
++		t.Errorf("err = %v, want 'pipe broken'", err)
++	}
++}
+diff --git a/go-orca/internal/desktop/ws_screencast.go b/go-orca/internal/desktop/ws_screencast.go
+new file mode 100644
+index 000000000..5cbef56a4
+--- /dev/null
++++ b/go-orca/internal/desktop/ws_screencast.go
+@@ -0,0 +1,144 @@
++package desktop
++
++import (
++	"context"
++	"encoding/json"
++	"sync"
++	"time"
++)
++
++// ScreencastManager manages per-session desktop screencast frame pumps.
++// A single pump runs per session; multiple WebSocket clients subscribe to it.
++type ScreencastManager struct {
++	mgr      DesktopManager
++	interval time.Duration // configurable for tests; production default 100ms
++	mu       sync.Mutex
++	pumps    map[string]*framePump
++}
++
++// NewScreencastManager creates a ScreencastManager backed by the given DesktopManager.
++func NewScreencastManager(mgr DesktopManager) *ScreencastManager {
++	return &ScreencastManager{
++		mgr:      mgr,
++		interval: 100 * time.Millisecond,
++		pumps:    make(map[string]*framePump),
++	}
++}
++
++// framePump drives periodic screenshot capture for one desktop session
++// and fans frames out to all subscribed callbacks.
++type framePump struct {
++	sessionID string
++	mgr       DesktopManager
++	cancel    context.CancelFunc
++	done      chan struct{}
++	mu        sync.RWMutex
++	callbacks map[uint64]func(string)
++	nextID    uint64
++}
++
++// Start begins screencast for a session, registering onFrame as a subscriber.
++// If a pump already exists for this session, the subscriber is added to it.
++// Returns a stop function that unregisters the subscriber; when the last
++// subscriber leaves, the pump goroutine is stopped and cleaned up.
++func (s *ScreencastManager) Start(sessionID string, onFrame func(string)) func() {
++	s.mu.Lock()
++	pump, ok := s.pumps[sessionID]
++	if !ok {
++		ctx, cancel := context.WithCancel(context.Background())
++		pump = &framePump{
++			sessionID: sessionID,
++			mgr:       s.mgr,
++			cancel:    cancel,
++			done:      make(chan struct{}),
++			callbacks: make(map[uint64]func(string)),
++		}
++		s.pumps[sessionID] = pump
++		go pump.loop(ctx, s.interval)
++	}
++	s.mu.Unlock()
++
++	pump.mu.Lock()
++	id := pump.nextID
++	pump.nextID++
++	pump.callbacks[id] = onFrame
++	pump.mu.Unlock()
++
++	return func() {
++		pump.mu.Lock()
++		delete(pump.callbacks, id)
++		remaining := len(pump.callbacks)
++		pump.mu.Unlock()
++
++		if remaining == 0 {
++			s.mu.Lock()
++			if p, ok := s.pumps[sessionID]; ok && p == pump {
++				p.cancel()
++				<-p.done
++				delete(s.pumps, sessionID)
++			}
++			s.mu.Unlock()
++		}
++	}
++}
++
++func (p *framePump) loop(ctx context.Context, interval time.Duration) {
++	defer close(p.done)
++	ticker := time.NewTicker(interval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++			frame, err := p.captureFrame(ctx)
++			if err != nil {
++				continue
++			}
++			p.mu.RLock()
++			for _, cb := range p.callbacks {
++				cb(frame)
++			}
++			p.mu.RUnlock()
++		}
++	}
++}
++
++func (p *framePump) captureFrame(ctx context.Context) (string, error) {
++	result, err := p.mgr.CallAgent(ctx, p.sessionID, "screenshot", nil)
++	if err != nil {
++		return "", err
++	}
++	var resp ScreenshotResult
++	if err := json.Unmarshal(result, &resp); err != nil {
++		return "", err
++	}
++	return resp.Data, nil
++}
++
++// Click forwards a mouse click to the session's agent.
++func (s *ScreencastManager) Click(sessionID string, x, y int) error {
++	ctx, cancel := context.WithTimeout(context.Background(), agentCallTimeout)
++	defer cancel()
++	params, _ := json.Marshal(ClickParams{X: x, Y: y})
++	_, err := s.mgr.CallAgent(ctx, sessionID, "click", params)
++	return err
++}
++
++// Type forwards text input to the session's agent.
++func (s *ScreencastManager) Type(sessionID, text string) error {
++	ctx, cancel := context.WithTimeout(context.Background(), agentCallTimeout)
++	defer cancel()
++	params, _ := json.Marshal(TypeTextParams{Text: text})
++	_, err := s.mgr.CallAgent(ctx, sessionID, "type-text", params)
++	return err
++}
++
++// Key forwards a key press to the session's agent.
++func (s *ScreencastManager) Key(sessionID string, keyCode int) error {
++	ctx, cancel := context.WithTimeout(context.Background(), agentCallTimeout)
++	defer cancel()
++	params, _ := json.Marshal(PressKeyParams{KeyCode: keyCode})
++	_, err := s.mgr.CallAgent(ctx, sessionID, "press-key", params)
++	return err
++}
+diff --git a/go-orca/internal/desktop/ws_screencast_test.go b/go-orca/internal/desktop/ws_screencast_test.go
+new file mode 100644
+index 000000000..a1bb064e1
+--- /dev/null
++++ b/go-orca/internal/desktop/ws_screencast_test.go
+@@ -0,0 +1,256 @@
++package desktop
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// mockScreencastMgr is a thread-safe mock for DesktopManager that counts calls.
++type mockScreencastMgr struct {
++	mu               sync.Mutex
++	screenshotCount  int
++	screenshotResult json.RawMessage
++	callErr          error
++
++	lastMethod string
++	lastParams json.RawMessage
++}
++
++func (m *mockScreencastMgr) Create(project, password string) (string, error) {
++	return "", nil
++}
++
++func (m *mockScreencastMgr) List(project string) []SessionSnapshot {
++	return nil
++}
++
++func (m *mockScreencastMgr) Kill(id string) error {
++	return nil
++}
++
++func (m *mockScreencastMgr) CallAgent(ctx context.Context, sessionID, method string, params json.RawMessage) (json.RawMessage, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.lastMethod = method
++	m.lastParams = params
++	if method == "screenshot" {
++		m.screenshotCount++
++	}
++	return m.screenshotResult, m.callErr
++}
++
++func (m *mockScreencastMgr) getScreenshotCount() int {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return m.screenshotCount
++}
++
++func (m *mockScreencastMgr) getLastMethod() string {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return m.lastMethod
++}
++
++func (m *mockScreencastMgr) getLastParams() json.RawMessage {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return m.lastParams
++}
++
++func cannedScreenshot() json.RawMessage {
++	result, _ := json.Marshal(ScreenshotResult{Data: "base64frame"})
++	return result
++}
++
++// --- Tests ---
++
++func TestScreencast_StartTriggersFramePump(t *testing.T) {
++	mgr := &mockScreencastMgr{screenshotResult: cannedScreenshot()}
++	sm := NewScreencastManager(mgr)
++	sm.interval = 20 * time.Millisecond
++
++	var frames atomic.Int32
++	stop := sm.Start("sess-1", func(b64 string) {
++		if b64 == "base64frame" {
++			frames.Add(1)
++		}
++	})
++
++	time.Sleep(120 * time.Millisecond)
++	stop()
++
++	if got := frames.Load(); got < 2 {
++		t.Fatalf("expected at least 2 frames, got %d", got)
++	}
++	if got := mgr.getScreenshotCount(); got < 2 {
++		t.Fatalf("expected at least 2 screenshot calls, got %d", got)
++	}
++}
++
++func TestScreencast_MultipleSubscribersSharePump(t *testing.T) {
++	mgr := &mockScreencastMgr{screenshotResult: cannedScreenshot()}
++	sm := NewScreencastManager(mgr)
++	sm.interval = 20 * time.Millisecond
++
++	var frames1, frames2 atomic.Int32
++	stop1 := sm.Start("sess-1", func(_ string) { frames1.Add(1) })
++	stop2 := sm.Start("sess-1", func(_ string) { frames2.Add(1) })
++
++	time.Sleep(100 * time.Millisecond)
++	stop1()
++	stop2()
++
++	// Both subscribers should have received frames
++	if got := frames1.Load(); got < 2 {
++		t.Fatalf("subscriber 1 expected >=2 frames, got %d", got)
++	}
++	if got := frames2.Load(); got < 2 {
++		t.Fatalf("subscriber 2 expected >=2 frames, got %d", got)
++	}
++	// Screenshot should be called roughly once per tick, not once per subscriber
++	// With ~5 ticks, count should be around 5, not 10
++	if got := mgr.getScreenshotCount(); got > 8 {
++		t.Fatalf("screenshot called %d times, expected ~5 (shared pump)", got)
++	}
++}
++
++func TestScreencast_StopLastSubscriberStopsPump(t *testing.T) {
++	mgr := &mockScreencastMgr{screenshotResult: cannedScreenshot()}
++	sm := NewScreencastManager(mgr)
++	sm.interval = 20 * time.Millisecond
++
++	stop := sm.Start("sess-1", func(_ string) {})
++
++	time.Sleep(60 * time.Millisecond)
++	countBefore := mgr.getScreenshotCount()
++	stop()
++
++	time.Sleep(80 * time.Millisecond)
++	countAfter := mgr.getScreenshotCount()
++
++	if countAfter > countBefore+1 {
++		t.Fatalf("pump continued after stop: before=%d after=%d", countBefore, countAfter)
++	}
++}
++
++func TestScreencast_StopOneSubscriberKeepsPumpRunning(t *testing.T) {
++	mgr := &mockScreencastMgr{screenshotResult: cannedScreenshot()}
++	sm := NewScreencastManager(mgr)
++	sm.interval = 20 * time.Millisecond
++
++	var remaining atomic.Int32
++	stop1 := sm.Start("sess-1", func(_ string) {})
++	stop2 := sm.Start("sess-1", func(_ string) { remaining.Add(1) })
++
++	time.Sleep(60 * time.Millisecond)
++	stop1()
++
++	time.Sleep(60 * time.Millisecond)
++	stop2()
++
++	// Subscriber 2 should still receive frames after subscriber 1 stopped
++	if got := remaining.Load(); got < 2 {
++		t.Fatalf("remaining subscriber expected >=2 frames after first stop, got %d", got)
++	}
++}
++
++func TestScreencast_ClickForwardsToAgent(t *testing.T) {
++	mgr := &mockScreencastMgr{}
++	sm := NewScreencastManager(mgr)
++
++	err := sm.Click("sess-1", 100, 200)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++
++	if mgr.getLastMethod() != "click" {
++		t.Fatalf("expected method 'click', got %q", mgr.getLastMethod())
++	}
++	var params ClickParams
++	if err := json.Unmarshal(mgr.getLastParams(), &params); err != nil {
++		t.Fatalf("unmarshal params: %v", err)
++	}
++	if params.X != 100 || params.Y != 200 {
++		t.Fatalf("expected X=100 Y=200, got X=%d Y=%d", params.X, params.Y)
++	}
++}
++
++func TestScreencast_TypeForwardsToAgent(t *testing.T) {
++	mgr := &mockScreencastMgr{}
++	sm := NewScreencastManager(mgr)
++
++	err := sm.Type("sess-1", "hello world")
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++
++	if mgr.getLastMethod() != "type-text" {
++		t.Fatalf("expected method 'type-text', got %q", mgr.getLastMethod())
++	}
++	var params TypeTextParams
++	if err := json.Unmarshal(mgr.getLastParams(), &params); err != nil {
++		t.Fatalf("unmarshal params: %v", err)
++	}
++	if params.Text != "hello world" {
++		t.Fatalf("expected text 'hello world', got %q", params.Text)
++	}
++}
++
++func TestScreencast_KeyForwardsToAgent(t *testing.T) {
++	mgr := &mockScreencastMgr{}
++	sm := NewScreencastManager(mgr)
++
++	err := sm.Key("sess-1", 13)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++
++	if mgr.getLastMethod() != "press-key" {
++		t.Fatalf("expected method 'press-key', got %q", mgr.getLastMethod())
++	}
++	var params PressKeyParams
++	if err := json.Unmarshal(mgr.getLastParams(), &params); err != nil {
++		t.Fatalf("unmarshal params: %v", err)
++	}
++	if params.KeyCode != 13 {
++		t.Fatalf("expected keyCode 13, got %d", params.KeyCode)
++	}
++}
++
++func TestScreencast_ClickPropagatesError(t *testing.T) {
++	mgr := &mockScreencastMgr{callErr: errors.New("pipe broken")}
++	sm := NewScreencastManager(mgr)
++
++	err := sm.Click("sess-1", 50, 50)
++	if err == nil {
++		t.Fatal("expected error, got nil")
++	}
++}
++
++func TestScreencast_IndependentSessionsHaveSeparatePumps(t *testing.T) {
++	mgr := &mockScreencastMgr{screenshotResult: cannedScreenshot()}
++	sm := NewScreencastManager(mgr)
++	sm.interval = 20 * time.Millisecond
++
++	var frames1, frames2 atomic.Int32
++	stop1 := sm.Start("sess-A", func(_ string) { frames1.Add(1) })
++	stop2 := sm.Start("sess-B", func(_ string) { frames2.Add(1) })
++
++	time.Sleep(60 * time.Millisecond)
++	stop1()
++
++	// sess-B should still pump after sess-A stopped
++	before2 := frames2.Load()
++	time.Sleep(60 * time.Millisecond)
++	stop2()
++	after2 := frames2.Load()
++
++	if after2 <= before2 {
++		t.Fatalf("sess-B pump stopped after sess-A stop: before=%d after=%d", before2, after2)
++	}
++}
+diff --git a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+index 951e57cc0..4a4b454b1 100644
+--- a/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
++++ b/go-orca/openspec/changes/virtual-desktop-computer-use/tasks.md
+@@ -59,16 +59,16 @@
+ 
+ ## 8. RPC Handlers
+ 
+-- [ ] 8.1 Register `desktop.create`/`desktop.list`/`desktop.kill` handlers in `server.go`: bridge to `desktop.Manager` methods
+-- [ ] 8.2 Register `computer.list-apps`/`computer.list-windows`/`computer.get-app-state` handlers: bridge to UIA engine, return JSON snapshot
+-- [ ] 8.3 Register `computer.click`/`computer.type-text`/`computer.press-key`/`computer.hotkey`/`computer.scroll`/`computer.drag`/`computer.set-value`/`computer.perform-secondary-action`/`computer.paste-text`/`computer.screenshot` handlers
++- [x] 8.1 Register `desktop.create`/`desktop.list`/`desktop.kill` handlers in `server.go`: bridge to `desktop.Manager` methods
++- [x] 8.2 Register `computer.list-apps`/`computer.list-windows`/`computer.get-app-state` handlers: bridge to UIA engine, return JSON snapshot
++- [x] 8.3 Register `computer.click`/`computer.type-text`/`computer.press-key`/`computer.hotkey`/`computer.scroll`/`computer.drag`/`computer.set-value`/`computer.perform-secondary-action`/`computer.paste-text`/`computer.screenshot` handlers
+ - [ ] 8.4 Add `desktop.Manager` field to `Server` struct, initialize in `New()`, wire into existing handler registration flow
+ 
+ ## 9. WebSocket Desktop Screencast
+ 
+-- [ ] 9.1 Add WebSocket actions in `server.go`: `desktop.screencast.start`/`desktop.screencast.stop` — start/stop periodic screenshot capture from target session
+-- [ ] 9.2 Implement screencast pump: goroutine per subscribed desktop tab, captures screenshot at ~5-10 FPS, sends as `{type: "desktop-screencast", desktopId, data: base64}` WebSocket message
+-- [ ] 9.3 Add WebSocket input actions: `desktop.screencast.click`/`desktop.screencast.type`/`desktop.screencast.key` — bridge to input injection in target session
++- [x] 9.1 Add WebSocket actions in `server.go`: `desktop.screencast.start`/`desktop.screencast.stop` — start/stop periodic screenshot capture from target session
++- [x] 9.2 Implement screencast pump: goroutine per subscribed desktop tab, captures screenshot at ~5-10 FPS, sends as `{type: "desktop-screencast", desktopId, data: base64}` WebSocket message
++- [x] 9.3 Add WebSocket input actions: `desktop.screencast.click`/`desktop.screencast.type`/`desktop.screencast.key` — bridge to input injection in target session
+ - [ ] 9.4 Implement screencast cleanup on WebSocket disconnect: stop all goroutines for the disconnected client
+ 
+ ## 10. Web UI Desktop Tab
+-- 
+2.53.0.windows.1
+

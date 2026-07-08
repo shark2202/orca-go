@@ -1,0 +1,551 @@
+From 719dc7b73da72e710e8ec4d5e388db88ff98de8c Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Tue, 7 Jul 2026 23:29:03 +0800
+Subject: [PATCH 16/16] fix(desktop): register computerCmd on root, align CLI
+ flags with spec
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Add computerCmd() to root.AddCommand in main.go (CRITICAL: was defined
+  but never registered, making all 13 computer.* CLI subcommands unreachable)
+- Rename --session to --desktop across all computer subcommands (spec alignment)
+- Add --app flag to commands requiring it (list-windows, get-app-state, click,
+  type-text, press-key, hotkey, scroll, drag, set-value, paste-text,
+  perform-secondary-action) — accepted but not forwarded to agent (Phase 1)
+- Rename --element-id to --element-index (spec alignment)
+- Add --json no-op flag for spec compliance (JSON is always default output)
+- Add --no-screenshot flag for get-app-state
+- Add --direction flag for scroll (translates to dx/dy wheel deltas)
+- Add named key translation for press-key (Return, Tab, Escape, etc.)
+- Add named chord translation for hotkey (CmdOrCtrl+A, Shift+Tab, etc.)
+- Replace parseKeyCodes with parseHotkeyChord and keyNameToVK
+- Add scrollDirectionToDelta helper
+---
+ go-orca/main.go                               |   2 +-
+ go-orca/main_desktop.go                       | 283 +++++++++++++-----
+ .../virtual-desktop-computer-use/.comet.yaml  |   2 +-
+ 3 files changed, 213 insertions(+), 74 deletions(-)
+
+diff --git a/go-orca/main.go b/go-orca/main.go
+index d97c6879b..dca39391d 100644
+--- a/go-orca/main.go
++++ b/go-orca/main.go
+@@ -19,7 +19,7 @@ func main() {
+ 		Use:   "go-orca",
+ 		Short: "AI-controlled terminal + browser",
+ 	}
+-	root.AddCommand(serveCmd(), terminalCmd(), browserCmd(), guiCmd(), projectCmd(), desktopCmd(), desktopAgentCmd())
++	root.AddCommand(serveCmd(), terminalCmd(), browserCmd(), guiCmd(), projectCmd(), desktopCmd(), computerCmd(), desktopAgentCmd())
+ 	if err := root.Execute(); err != nil {
+ 		os.Exit(1)
+ 	}
+diff --git a/go-orca/main_desktop.go b/go-orca/main_desktop.go
+index e291d3cd9..ffad22efb 100644
+--- a/go-orca/main_desktop.go
++++ b/go-orca/main_desktop.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"os"
++	"strconv"
+ 	"strings"
+ 
+ 	"github.com/orca/go-orca/internal/desktop/agent"
+@@ -97,206 +98,254 @@ func computerCmd() *cobra.Command {
+ }
+ 
+ func computerListAppsCmd() *cobra.Command {
+-	var session string
++	var desktopID, app string
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "list-apps",
+ 		Short: "List running applications in the desktop session",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+-			resp, err := rpc.Call("computer.list-apps", map[string]string{"session": session})
++			resp, err := rpc.Call("computer.list-apps", map[string]string{"session": desktopID})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name filter (Phase 1: accepted but not forwarded)")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerListWindowsCmd() *cobra.Command {
+-	var session string
++	var desktopID, app string
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "list-windows",
+ 		Short: "List top-level windows in the desktop session",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+-			resp, err := rpc.Call("computer.list-windows", map[string]string{"session": session})
++			resp, err := rpc.Call("computer.list-windows", map[string]string{"session": desktopID})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name filter (Phase 1: accepted but not forwarded)")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerGetAppStateCmd() *cobra.Command {
+-	var session, path string
++	var desktopID, app, path string
++	var noScreenshot, jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "get-app-state",
+ 		Short: "Get UI element tree for an application window",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+ 			resp, err := rpc.Call("computer.get-app-state", map[string]string{
+-				"session": session,
+-				"path":    path,
++				"session":       desktopID,
++				"path":          path,
++				"app":           app,
++				"no_screenshot": strconv.FormatBool(noScreenshot),
+ 			})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name (Phase 1: accepted but not forwarded)")
+ 	cmd.Flags().StringVar(&path, "path", "", "navigation path (e.g. 'Window Name>Panel>Button')")
++	cmd.Flags().BoolVar(&noScreenshot, "no-screenshot", false, "omit screenshot data from response")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerClickCmd() *cobra.Command {
+-	var session string
++	var desktopID, app, elementIndex string
+ 	var x, y int
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "click",
+-		Short: "Click at coordinates",
++		Short: "Click at coordinates or by element index",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+ 			resp, err := rpc.Call("computer.click", map[string]any{
+-				"session": session,
+-				"x":       x,
+-				"y":       y,
++				"session":       desktopID,
++				"x":             x,
++				"y":             y,
++				"app":           app,
++				"element_index": elementIndex,
+ 			})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name (Phase 1: accepted but not forwarded)")
++	cmd.Flags().StringVar(&elementIndex, "element-index", "", "element index (Phase 1: accepted but not forwarded)")
+ 	cmd.Flags().IntVar(&x, "x", 0, "X coordinate")
+ 	cmd.Flags().IntVar(&y, "y", 0, "Y coordinate")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerTypeTextCmd() *cobra.Command {
+-	var session, text string
++	var desktopID, app, text string
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "type-text",
+ 		Short: "Type text at current focus",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+ 			resp, err := rpc.Call("computer.type-text", map[string]string{
+-				"session": session,
++				"session": desktopID,
+ 				"text":    text,
++				"app":     app,
+ 			})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name (Phase 1: accepted but not forwarded)")
+ 	cmd.Flags().StringVar(&text, "text", "", "text to type")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerPressKeyCmd() *cobra.Command {
+-	var session string
+-	var keyCode int
++	var desktopID, app, keyName string
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "press-key",
+-		Short: "Press a single key by Windows virtual-key code",
++		Short: "Press a single key (named key or VK code)",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
++			keyCode, ok := keyNameToVK(keyName)
++			if !ok {
++				return fmt.Errorf("unknown key: %s", keyName)
++			}
+ 			resp, err := rpc.Call("computer.press-key", map[string]any{
+-				"session": session,
+-				"keyCode": keyCode,
++				"session":  desktopID,
++				"keyCode":  keyCode,
++				"app":      app,
+ 			})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
+-	cmd.Flags().IntVar(&keyCode, "key", 0, "Windows virtual-key code (e.g. 13=Enter, 27=Esc)")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name (Phase 1: accepted but not forwarded)")
++	cmd.Flags().StringVar(&keyName, "key", "", "key name (Return, Tab, Escape, Backspace, Delete, Up, Down, Left, Right, Space) or VK code")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerHotkeyCmd() *cobra.Command {
+-	var session string
+-	var keys string
++	var desktopID, app, key string
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "hotkey",
+-		Short: "Press a key combination (comma-separated VK codes)",
++		Short: "Press a key combination (e.g. CmdOrCtrl+A, Shift+Tab)",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+-			keyCodes := parseKeyCodes(keys)
++			keyCodes := parseHotkeyChord(key)
++			if len(keyCodes) == 0 {
++				return fmt.Errorf("no valid keys in chord: %s", key)
++			}
+ 			resp, err := rpc.Call("computer.hotkey", map[string]any{
+-				"session": session,
++				"session": desktopID,
+ 				"keys":    keyCodes,
++				"app":     app,
+ 			})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
+-	cmd.Flags().StringVar(&keys, "keys", "", "comma-separated VK codes (e.g. '17,86' for Ctrl+V)")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name (Phase 1: accepted but not forwarded)")
++	cmd.Flags().StringVar(&key, "key", "", "key chord (e.g. CmdOrCtrl+A, CmdOrCtrl+Shift+P, Shift+Tab)")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerScrollCmd() *cobra.Command {
+-	var session string
+-	var x, y, dx, dy int
++	var desktopID, app, direction string
++	var x, y int
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "scroll",
+-		Short: "Scroll at coordinates",
++		Short: "Scroll at coordinates in a direction",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
++			dx, dy := scrollDirectionToDelta(direction)
+ 			resp, err := rpc.Call("computer.scroll", map[string]any{
+-				"session": session,
+-				"x":       x,
+-				"y":       y,
+-				"dx":      dx,
+-				"dy":      dy,
++				"session":   desktopID,
++				"x":         x,
++				"y":         y,
++				"dx":        dx,
++				"dy":        dy,
++				"app":       app,
+ 			})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name (Phase 1: accepted but not forwarded)")
+ 	cmd.Flags().IntVar(&x, "x", 0, "X coordinate")
+ 	cmd.Flags().IntVar(&y, "y", 0, "Y coordinate")
+-	cmd.Flags().IntVar(&dx, "dx", 0, "horizontal scroll delta")
+-	cmd.Flags().IntVar(&dy, "dy", 0, "vertical scroll delta")
++	cmd.Flags().StringVar(&direction, "direction", "down", "scroll direction (up, down, left, right)")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerDragCmd() *cobra.Command {
+-	var session string
++	var desktopID, app string
+ 	var x1, y1, x2, y2 int
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "drag",
+ 		Short: "Drag from one point to another",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+ 			resp, err := rpc.Call("computer.drag", map[string]any{
+-				"session": session,
++				"session": desktopID,
+ 				"x1":      x1,
+ 				"y1":      y1,
+ 				"x2":      x2,
+ 				"y2":      y2,
++				"app":     app,
+ 			})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name (Phase 1: accepted but not forwarded)")
+ 	cmd.Flags().IntVar(&x1, "from-x", 0, "start X")
+ 	cmd.Flags().IntVar(&y1, "from-y", 0, "start Y")
+ 	cmd.Flags().IntVar(&x2, "to-x", 0, "end X")
+ 	cmd.Flags().IntVar(&y2, "to-y", 0, "end Y")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerSetValueCmd() *cobra.Command {
+-	var session, elementID, value string
++	var desktopID, app, elementIndex, value string
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "set-value",
+-		Short: "Set the value of a UI element by runtime ID",
++		Short: "Set the value of a UI element by element index",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+ 			resp, err := rpc.Call("computer.set-value", map[string]string{
+-				"session":    session,
+-				"element_id": elementID,
+-				"value":      value,
++				"session":      desktopID,
++				"element_id":   elementIndex,
++				"value":        value,
++				"app":          app,
+ 			})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
+-	cmd.Flags().StringVar(&elementID, "element-id", "", "UI element runtime ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name (Phase 1: accepted but not forwarded)")
++	cmd.Flags().StringVar(&elementIndex, "element-index", "", "element index (runtime ID)")
+ 	cmd.Flags().StringVar(&value, "value", "", "value to set")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerScreenshotCmd() *cobra.Command {
+-	var session string
++	var desktopID string
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "screenshot",
+ 		Short: "Capture a screenshot (raw JPEG to stdout)",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+-			resp, err := rpc.Call("computer.screenshot", map[string]string{"session": session})
++			resp, err := rpc.Call("computer.screenshot", map[string]string{"session": desktopID})
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -309,43 +358,54 @@ func computerScreenshotCmd() *cobra.Command {
+ 			return nil
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerPasteTextCmd() *cobra.Command {
+-	var session, text string
++	var desktopID, app, text string
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "paste-text",
+-		Short: "Paste text (Phase 1 placeholder)",
++		Short: "Paste text via clipboard (Phase 1 placeholder)",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+ 			resp, err := rpc.Call("computer.paste-text", map[string]string{
+-				"session": session,
++				"session": desktopID,
+ 				"text":    text,
++				"app":     app,
+ 			})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name (Phase 1: accepted but not forwarded)")
+ 	cmd.Flags().StringVar(&text, "text", "", "text to paste")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+ func computerPerformSecondaryActionCmd() *cobra.Command {
+-	var session, elementID string
++	var desktopID, app, elementIndex, action string
++	var jsonOut bool
+ 	cmd := &cobra.Command{
+ 		Use:   "perform-secondary-action",
+ 		Short: "Perform secondary action on a UI element (Phase 1 placeholder)",
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+ 			resp, err := rpc.Call("computer.perform-secondary-action", map[string]string{
+-				"session":    session,
+-				"element_id": elementID,
++				"session":      desktopID,
++				"element_id":   elementIndex,
++				"action":       action,
++				"app":          app,
+ 			})
+ 			return rpcErr(resp, err)
+ 		},
+ 	}
+-	cmd.Flags().StringVar(&session, "session", "", "desktop session ID")
+-	cmd.Flags().StringVar(&elementID, "element-id", "", "UI element runtime ID")
++	cmd.Flags().StringVar(&desktopID, "desktop", "", "desktop session ID")
++	cmd.Flags().StringVar(&app, "app", "", "app name (Phase 1: accepted but not forwarded)")
++	cmd.Flags().StringVar(&elementIndex, "element-index", "", "element index (runtime ID)")
++	cmd.Flags().StringVar(&action, "action", "", "action name (Invoke, Select, Toggle)")
++	cmd.Flags().BoolVar(&jsonOut, "json", false, "output as JSON (always on)")
+ 	return cmd
+ }
+ 
+@@ -372,19 +432,98 @@ func desktopAgentCmd() *cobra.Command {
+ 	return cmd
+ }
+ 
+-// parseKeyCodes converts "17,86" into []int{17, 86}.
+-func parseKeyCodes(s string) []int {
+-	parts := strings.Split(s, ",")
++// keyNameToVK maps named keys to Windows virtual-key codes.
++// Spec: press-key accepts named keys (Return, Tab, Escape, etc.).
++func keyNameToVK(name string) (int, bool) {
++	switch strings.ToLower(name) {
++	case "return", "enter":
++		return 0x0D, true
++	case "tab":
++		return 0x09, true
++	case "escape", "esc":
++		return 0x1B, true
++	case "backspace", "back":
++		return 0x08, true
++	case "delete", "del":
++		return 0x2E, true
++	case "up":
++		return 0x26, true
++	case "down":
++		return 0x28, true
++	case "left":
++		return 0x25, true
++	case "right":
++		return 0x27, true
++	case "space":
++		return 0x20, true
++	case "home":
++		return 0x24, true
++	case "end":
++		return 0x23, true
++	case "pageup":
++		return 0x21, true
++	case "pagedown":
++		return 0x22, true
++	}
++	if n, err := strconv.Atoi(name); err == nil {
++		return n, true
++	}
++	if len(name) == 1 {
++		c := name[0]
++		if c >= 'a' && c <= 'z' {
++			return int(c - 32), true
++		}
++		if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
++			return int(c), true
++		}
++	}
++	return 0, false
++}
++
++// parseHotkeyChord parses a chord like "CmdOrCtrl+Shift+P" into VK codes.
++// CmdOrCtrl maps to Ctrl on Windows (Phase 1 is Windows-only).
++func parseHotkeyChord(chord string) []int {
++	parts := strings.Split(chord, "+")
+ 	codes := make([]int, 0, len(parts))
+ 	for _, p := range parts {
+ 		p = strings.TrimSpace(p)
+ 		if p == "" {
+ 			continue
+ 		}
+-		var code int
+-		if _, err := fmt.Sscanf(p, "%d", &code); err == nil {
+-			codes = append(codes, code)
++		switch strings.ToLower(p) {
++		case "cmdorctrl", "ctrl", "control":
++			codes = append(codes, 0x11)
++			continue
++		case "shift":
++			codes = append(codes, 0x10)
++			continue
++		case "alt", "option":
++			codes = append(codes, 0x12)
++			continue
++		case "cmd", "meta", "win":
++			codes = append(codes, 0x5B)
++			continue
++		}
++		if vk, ok := keyNameToVK(p); ok {
++			codes = append(codes, vk)
+ 		}
+ 	}
+ 	return codes
+ }
++
++// scrollDirectionToDelta translates a direction name to scroll deltas.
++// One wheel notch = WHEEL_DELTA (120).
++func scrollDirectionToDelta(direction string) (dx, dy int) {
++	switch strings.ToLower(direction) {
++	case "up":
++		return 0, -120
++	case "down":
++		return 0, 120
++	case "left":
++		return -120, 0
++	case "right":
++		return 120, 0
++	default:
++		return 0, 120
++	}
++}
+diff --git a/go-orca/openspec/changes/virtual-desktop-computer-use/.comet.yaml b/go-orca/openspec/changes/virtual-desktop-computer-use/.comet.yaml
+index 0009c8f67..6889e22c1 100644
+--- a/go-orca/openspec/changes/virtual-desktop-computer-use/.comet.yaml
++++ b/go-orca/openspec/changes/virtual-desktop-computer-use/.comet.yaml
+@@ -7,7 +7,7 @@ subagent_dispatch: null
+ tdd_mode: tdd
+ review_mode: thorough
+ isolation: worktree
+-verify_mode: null
++verify_mode: full
+ auto_transition: true
+ base_ref: b866093e5ec974b575f40f14bcad6ceb64b6cef8
+ handoff_context: openspec/changes/virtual-desktop-computer-use/.comet/handoff/design-context.json
+-- 
+2.53.0.windows.1
+

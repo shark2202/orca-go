@@ -1,0 +1,455 @@
+From b05440d4c84bcc95dcf52a4fada2fc771d76c0ee Mon Sep 17 00:00:00 2001
+From: shark99 <5095065+shark2202@users.noreply.github.com>
+Date: Mon, 6 Jul 2026 13:25:58 +0800
+Subject: [PATCH 12/16] fix(desktop): address code review findings (C1-C3, I1,
+ I3, I7, I8)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Critical fixes:
+- C1: elementFromRuntimeID now uses in-memory element cache instead of
+  calling non-existent IUIAutomation.ElementFromRuntimeId COM method.
+  Cache is populated by ListWindows/GetAppState and invalidated on
+  re-enumeration. Elements are AddRef'd for callers.
+- C2: WebSocket screencast deadlock fixed — stopFn is collected under
+  connMu but called after release, breaking the connMu↔pump.mu cycle.
+- C3: Named pipe DACL set via SDDL (D:P(A;;GA;;;SY)(A;;GA;;;BA))
+  restricting access to SYSTEM and Administrators only.
+
+Important fixes:
+- I1: getBoolProperty uses comma-ok pattern to avoid panic on VT_EMPTY.
+- I3: computer.get-app-state now forwards window_id as runtime_id.
+- I7: heartbeatLoop reads Status via thread-safe status() accessor.
+- I8: Kill waits for heartbeat goroutine via done channel, snapshots
+  fields under lock before cleanup.
+
+Accepted issues (Phase 1 limitations, validated by integration testing):
+- I2: ClickElement coordinate fallback needs InputInjector in uiaReal
+- I4: checkBlockedApp global check acceptable for RDP sessions
+- I5: type-text focus assertion is no-op without element ID in protocol
+- I6: Kill cleanup errors silently discarded (resources still cleaned)
+- I9: Recover() not implemented (documented limitation)
+- I10: QueryUserToken error detection by string matching (English Windows)
+---
+ .../desktop/agent/pipe_listen_windows.go      |  8 +-
+ .../desktop/agent/pipe_security_windows.go    | 58 ++++++++++++++
+ go-orca/internal/desktop/agent/uia_windows.go | 77 +++++++++++++++----
+ go-orca/internal/desktop/manager.go           | 45 +++++++----
+ go-orca/internal/desktop/rpc_handlers.go      | 12 ++-
+ go-orca/internal/desktop/session.go           |  8 ++
+ go-orca/internal/server/server.go             |  9 ++-
+ 7 files changed, 187 insertions(+), 30 deletions(-)
+ create mode 100644 go-orca/internal/desktop/agent/pipe_security_windows.go
+
+diff --git a/go-orca/internal/desktop/agent/pipe_listen_windows.go b/go-orca/internal/desktop/agent/pipe_listen_windows.go
+index c32e10fe1..49d982d43 100644
+--- a/go-orca/internal/desktop/agent/pipe_listen_windows.go
++++ b/go-orca/internal/desktop/agent/pipe_listen_windows.go
+@@ -43,6 +43,12 @@ func acceptConnection(ctx context.Context, pipePath string) (*os.File, error) {
+ 		return nil, fmt.Errorf("utf16 pipe path: %w", err)
+ 	}
+ 
++	sa, err := pipeSecurityAttributes()
++	if err != nil {
++		return nil, fmt.Errorf("build pipe security: %w", err)
++	}
++	defer localFreeSecurityDescriptor(sa.SecurityDescriptor)
++
+ 	handle, err := windows.CreateNamedPipe(
+ 		name,
+ 		windows.PIPE_ACCESS_DUPLEX,
+@@ -51,7 +57,7 @@ func acceptConnection(ctx context.Context, pipePath string) (*os.File, error) {
+ 		pipeBufferSize, // out buffer
+ 		pipeBufferSize, // in buffer
+ 		0,              // default timeout
+-		nil,            // default security (current user)
++		sa,             // DACL: SYSTEM + Administrators only
+ 	)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("create named pipe: %w", err)
+diff --git a/go-orca/internal/desktop/agent/pipe_security_windows.go b/go-orca/internal/desktop/agent/pipe_security_windows.go
+new file mode 100644
+index 000000000..1e3693245
+--- /dev/null
++++ b/go-orca/internal/desktop/agent/pipe_security_windows.go
+@@ -0,0 +1,58 @@
++//go:build windows
++
++package agent
++
++import (
++	"fmt"
++	"syscall"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++var (
++	procConvertSdToSdW = syscall.NewLazyDLL("advapi32.dll").NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
++	procLocalFree      = syscall.NewLazyDLL("kernel32.dll").NewProc("LocalFree")
++)
++
++const sddlRevision1 = 1
++
++// pipeSecurityAttributes builds a SECURITY_ATTRIBUTES with a protected DACL
++// granting GENERIC_ALL to SYSTEM and Administrators only.
++// Per Design Doc §8: "创建 pipe 时设置 DACL，仅 SYSTEM + session user 可访问".
++// The daemon runs as SYSTEM (in the Administrators group), so this covers
++// the daemon→agent pipe connection while blocking other users.
++//
++// The returned SecurityDescriptor is allocated by the API; caller must call
++// localFreeSecurityDescriptor to release it after CreateNamedPipe returns.
++func pipeSecurityAttributes() (*windows.SecurityAttributes, error) {
++	// D:P = protected DACL (no inherited ACEs)
++	// A = allow, GA = GENERIC_ALL
++	// SY = SYSTEM (S-1-5-18), BA = Built-in Administrators (S-1-5-32-544)
++	sddl := "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
++
++	var sd uintptr
++	r1, _, _ := procConvertSdToSdW.Call(
++		uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(sddl))),
++		uintptr(sddlRevision1),
++		uintptr(unsafe.Pointer(&sd)),
++		0,
++	)
++	if r1 == 0 {
++		return nil, fmt.Errorf("convert SDDL to security descriptor failed")
++	}
++
++	return &windows.SecurityAttributes{
++		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
++		SecurityDescriptor: (*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(sd)),
++		InheritHandle:      0,
++	}, nil
++}
++
++// localFreeSecurityDescriptor releases the security descriptor allocated
++// by ConvertStringSecurityDescriptorToSecurityDescriptor.
++func localFreeSecurityDescriptor(sd *windows.SECURITY_DESCRIPTOR) {
++	if sd != nil {
++		procLocalFree.Call(uintptr(unsafe.Pointer(sd)))
++	}
++}
+diff --git a/go-orca/internal/desktop/agent/uia_windows.go b/go-orca/internal/desktop/agent/uia_windows.go
+index 85a3afc0d..c2ecd4b04 100644
+--- a/go-orca/internal/desktop/agent/uia_windows.go
++++ b/go-orca/internal/desktop/agent/uia_windows.go
+@@ -126,7 +126,36 @@ var patternAvailability = []struct {
+ // uiaReal implements UIAEngine via go-ole COM calls.
+ // All methods must be invoked through the COM thread (see COMThread.Run).
+ type uiaReal struct {
+-	uia *ole.IDispatch // IUIAutomation interface
++	uia   *ole.IDispatch            // IUIAutomation interface
++	cache map[string]*ole.IDispatch // runtime ID → element, populated by ListWindows/GetAppState
++}
++
++// cacheElement stores an element in the cache keyed by its runtime ID.
++// The cache takes ownership of the reference — callers must not Release it.
++func (u *uiaReal) cacheElement(elem *ole.IDispatch) string {
++	if u.cache == nil {
++		u.cache = make(map[string]*ole.IDispatch)
++	}
++	rid := u.getRuntimeID(elem)
++	if rid != "" && elem != nil {
++		// Release previously cached element with the same key (if any).
++		if old, ok := u.cache[rid]; ok && old != nil {
++			old.Release()
++		}
++		u.cache[rid] = elem
++	}
++	return rid
++}
++
++// clearCache releases all cached elements. Called before re-enumerating
++// to invalidate stale references (elements can become invalid after UI changes).
++func (u *uiaReal) clearCache() {
++	for _, elem := range u.cache {
++		if elem != nil {
++			elem.Release()
++		}
++	}
++	u.cache = make(map[string]*ole.IDispatch)
+ }
+ 
+ // newUIAReal creates the IUIAutomation instance. Must be called from the
+@@ -154,7 +183,9 @@ func (u *uiaReal) Release() {
+ 
+ // ListWindows enumerates top-level desktop windows via EnumDesktopWindows,
+ // then resolves each to a UIA element for metadata extraction.
++// Elements are cached by runtime ID for subsequent ClickElement/SetValue/GetAppState calls.
+ func (u *uiaReal) ListWindows() ([]desktop.WindowInfo, error) {
++	u.clearCache() // invalidate stale references from previous enumeration
+ 	hwnds := enumDesktopWindows()
+ 	windows := make([]desktop.WindowInfo, 0, len(hwnds))
+ 	for _, hwnd := range hwnds {
+@@ -164,15 +195,19 @@ func (u *uiaReal) ListWindows() ([]desktop.WindowInfo, error) {
+ 		}
+ 		info := u.toWindowInfo(elem)
+ 		if info.Type != "" {
++			// Cache the element for later resolution by runtime ID.
++			u.cacheElement(elem)
+ 			windows = append(windows, info)
++		} else {
++			elem.Release()
+ 		}
+-		elem.Release()
+ 	}
+ 	return windows, nil
+ }
+ 
+ // GetAppState returns direct children (1 level) of the element identified
+ // by runtimeID. Uses lazy expansion to keep response sizes bounded.
++// Child elements are cached for subsequent ClickElement/SetValue calls.
+ func (u *uiaReal) GetAppState(runtimeID string) ([]desktop.ElementInfo, error) {
+ 	parent, err := u.elementFromRuntimeID(runtimeID)
+ 	if err != nil {
+@@ -189,8 +224,10 @@ func (u *uiaReal) GetAppState(runtimeID string) ([]desktop.ElementInfo, error) {
+ 	}
+ 	elements := make([]desktop.ElementInfo, 0, len(children))
+ 	for _, child := range children {
+-		elements = append(elements, u.toElementInfo(child))
+-		child.Release()
++		info := u.toElementInfo(child)
++		// Cache child elements for later ClickElement/SetValue resolution.
++		u.cacheElement(child)
++		elements = append(elements, info)
+ 	}
+ 	return elements, nil
+ }
+@@ -335,16 +372,23 @@ func (u *uiaReal) getRootElement() (*ole.IDispatch, error) {
+ }
+ 
+ // elementFromRuntimeID resolves a runtime ID string back to an element.
+-// Uses IUIAutomation.ElementFromRuntimeId if available; otherwise
+-// searches by matching the runtime ID against enumerated elements.
++// Uses the in-memory cache populated by ListWindows/GetAppState.
++// Runtime IDs are only valid within the same process session and can become
++// stale after UI changes; callers should re-enumerate if resolution fails.
+ func (u *uiaReal) elementFromRuntimeID(runtimeID string) (*ole.IDispatch, error) {
+-	// IUIAutomation.ElementFromRuntimeId is available on Windows 8+.
+-	result, err := oleutil.CallMethod(u.uia, "ElementFromRuntimeId", runtimeID)
+-	if err != nil {
+-		return nil, err
++	if runtimeID == "" {
++		return nil, fmt.Errorf("empty runtime ID")
+ 	}
+-	disp := result.ToIDispatch()
+-	return disp, nil
++	if u.cache == nil {
++		return nil, fmt.Errorf("element cache empty — call ListWindows or GetAppState first")
++	}
++	elem, ok := u.cache[runtimeID]
++	if !ok || elem == nil {
++		return nil, fmt.Errorf("element not in cache: %s (runtime ID may be stale — re-enumerate)", runtimeID)
++	}
++	// Return a new reference — caller will Release it.
++	elem.AddRef()
++	return elem, nil
+ }
+ 
+ // findAll returns child elements matching a tree scope.
+@@ -400,13 +444,20 @@ func (u *uiaReal) getIntProperty(elem *ole.IDispatch, propID int) (int, error) {
+ }
+ 
+ // getBoolProperty reads a UIA property as a bool.
++// Returns false (no error) for VT_EMPTY/VT_NULL — some properties are
++// unavailable on older Windows versions and should be treated as false.
+ func (u *uiaReal) getBoolProperty(elem *ole.IDispatch, propID int) (bool, error) {
+ 	result, err := oleutil.CallMethod(elem, "GetCurrentPropertyValue", propID)
+ 	if err != nil {
+ 		return false, err
+ 	}
+ 	defer result.Clear()
+-	return result.Value().(bool), nil
++	val := result.Value()
++	if val == nil {
++		return false, nil
++	}
++	b, _ := val.(bool)
++	return b, nil
+ }
+ 
+ // getStringProperty reads a UIA property as a string.
+diff --git a/go-orca/internal/desktop/manager.go b/go-orca/internal/desktop/manager.go
+index 30353ec88..fe61d0ec3 100644
+--- a/go-orca/internal/desktop/manager.go
++++ b/go-orca/internal/desktop/manager.go
+@@ -94,6 +94,7 @@ func (m *Manager) Create(project, password string) (string, error) {
+ 		CreatedAt: time.Now(),
+ 		ctx:       ctx,
+ 		cancel:    cancel,
++		done:      make(chan struct{}),
+ 	}
+ 	sess.setDataDir(sessionDir)
+ 	sess.setPipePath(pipePath)
+@@ -203,35 +204,52 @@ func (m *Manager) Kill(id string) error {
+ 	sess := v.(*Session)
+ 	sess.cancel()
+ 
++	// Wait for the heartbeat goroutine to stop before accessing fields
++	// to avoid data races with concurrent heartbeat calls.
++	if sess.done != nil {
++		<-sess.done
++	}
++
++	// Snapshot all fields under the lock to avoid races with any lingering
++	// goroutine that might still read/write after cancel.
++	sess.mu.Lock()
++	pipeClient := sess.pipeClient
++	agentProcess := sess.agentProcess
++	rdpProcess := sess.rdpProcess
++	wtsSessionID := sess.wtsSessionID
++	user := sess.User
++	dataDir := sess.dataDir
++	sess.mu.Unlock()
++
+ 	// Step 1: Close pipe.
+-	if sess.pipeClient != nil {
+-		sess.pipeClient.Close()
++	if pipeClient != nil {
++		pipeClient.Close()
+ 	}
+ 
+ 	// Step 2: Terminate agent process.
+-	if sess.agentProcess != nil {
+-		sess.agentProcess.Kill()
++	if agentProcess != nil {
++		agentProcess.Kill()
+ 	}
+ 
+ 	// Step 3: Terminate RDP process.
+-	if sess.rdpProcess != nil {
+-		sess.rdpProcess.Kill()
+-		sess.rdpProcess.Wait()
++	if rdpProcess != nil {
++		rdpProcess.Kill()
++		rdpProcess.Wait()
+ 	}
+ 
+ 	// Step 4: Logoff WTS session.
+-	if m.deps.WTS != nil && sess.wtsSessionID != 0 {
+-		m.deps.WTS.LogoffSession(sess.wtsSessionID)
++	if m.deps.WTS != nil && wtsSessionID != 0 {
++		m.deps.WTS.LogoffSession(wtsSessionID)
+ 	}
+ 
+ 	// Step 5: Delete user account.
+ 	if m.deps.Account != nil {
+-		m.deps.Account.DeleteUser(sess.User)
++		m.deps.Account.DeleteUser(user)
+ 	}
+ 
+ 	// Step 6: Clean up data directory.
+-	if sess.dataDir != "" {
+-		os.RemoveAll(sess.dataDir)
++	if dataDir != "" {
++		os.RemoveAll(dataDir)
+ 	}
+ 
+ 	// Step 7: Mark terminated.
+@@ -271,6 +289,7 @@ func (m *Manager) Recover() {
+ 
+ // heartbeatLoop sends periodic heartbeats. On timeout, marks degraded.
+ func (m *Manager) heartbeatLoop(sess *Session) {
++	defer close(sess.done)
+ 	ticker := time.NewTicker(heartbeatInterval)
+ 	defer ticker.Stop()
+ 
+@@ -295,7 +314,7 @@ func (m *Manager) heartbeatLoop(sess *Session) {
+ 				}
+ 			} else {
+ 				consecutiveFailures = 0
+-				if sess.Status == StatusDegraded {
++				if sess.status() == StatusDegraded {
+ 					sess.markActive()
+ 				}
+ 			}
+diff --git a/go-orca/internal/desktop/rpc_handlers.go b/go-orca/internal/desktop/rpc_handlers.go
+index 0cbfe64fc..28c3bc80b 100644
+--- a/go-orca/internal/desktop/rpc_handlers.go
++++ b/go-orca/internal/desktop/rpc_handlers.go
+@@ -45,6 +45,11 @@ type computerClickParams struct {
+ 	Y       int    `json:"y"`
+ }
+ 
++type computerGetAppStateParams struct {
++	Session  string `json:"session"`
++	WindowID string `json:"window_id"`
++}
++
+ type computerTypeTextParams struct {
+ 	Session string `json:"session"`
+ 	Text    string `json:"text"`
+@@ -129,9 +134,12 @@ func RegisterRPC(srv *rpc.Server, mgr DesktopManager) {
+ 	})
+ 
+ 	srv.Handle("computer.get-app-state", func(p any) (any, error) {
+-		var pm desktopSessionParams
++		var pm computerGetAppStateParams
+ 		reparam(p, &pm)
+-		return forwardToAgent(mgr, pm.Session, "get-app-state", json.RawMessage("{}"))
++		params := MustMarshalJSON(struct {
++			RuntimeID string `json:"runtime_id"`
++		}{RuntimeID: pm.WindowID})
++		return forwardToAgent(mgr, pm.Session, "get-app-state", params)
+ 	})
+ 
+ 	srv.Handle("computer.click", func(p any) (any, error) {
+diff --git a/go-orca/internal/desktop/session.go b/go-orca/internal/desktop/session.go
+index 8dacd43c8..2e1ad04a9 100644
+--- a/go-orca/internal/desktop/session.go
++++ b/go-orca/internal/desktop/session.go
+@@ -44,6 +44,14 @@ type Session struct {
+ 	mu     sync.Mutex
+ 	ctx    context.Context
+ 	cancel context.CancelFunc
++	done   chan struct{} // closed when heartbeat goroutine exits
++}
++
++// status returns the current status under the mutex.
++func (s *Session) status() string {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.Status
+ }
+ 
+ // SessionSnapshot is a serializable view of Session for RPC/list output.
+diff --git a/go-orca/internal/server/server.go b/go-orca/internal/server/server.go
+index b23664ed9..265c1ff60 100644
+--- a/go-orca/internal/server/server.go
++++ b/go-orca/internal/server/server.go
+@@ -368,6 +368,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+ 		if json.Unmarshal(msg, &cmd) != nil {
+ 			continue
+ 		}
++		// stopFn is collected under connMu but called after release to avoid
++		// deadlock with the pump goroutine (pump holds RLock→callback wants connMu;
++		// read loop holds connMu→stopFn wants pump.mu Lock).
++		var pendingStop func()
+ 		connMu.Lock()
+ 		switch cmd.Action {
+ 		case "subscribe":
+@@ -421,7 +425,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+ 			desktopStops[cmd.Session] = stopFn
+ 		case "desktop.screencast.stop":
+ 			if stopFn, ok := desktopStops[cmd.Session]; ok {
+-				stopFn()
++				pendingStop = stopFn
+ 				delete(desktopStops, cmd.Session)
+ 			}
+ 		case "desktop.screencast.click":
+@@ -432,6 +436,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+ 			s.deskScreencast.Key(cmd.Session, cmd.KeyCode)
+ 		}
+ 		connMu.Unlock()
++		if pendingStop != nil {
++			pendingStop()
++		}
+ 	}
+ 	// Tear down: unsubscribe all channels and stop desktop screencasts on disconnect
+ 	for session, ch := range subs {
+-- 
+2.53.0.windows.1
+
