@@ -655,4 +655,42 @@ mod tests {
             vec!["shown".to_string(), "hidden".to_string(), "destroyed".to_string()]
         );
     }
+
+    // ─── Error-path tests ───
+
+    #[test]
+    fn err_unsubscribe_twice_second_fails() {
+        let mut bus = EventBus::new();
+        let id = bus.subscribe(EventFilter::All, |_| Propagation::Continue);
+        bus.unsubscribe(id).unwrap();
+        // Second unsubscribe of same handler should fail
+        let result = bus.unsubscribe(id);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_emit_after_clear_returns_zero() {
+        let mut bus = EventBus::new();
+        bus.subscribe(EventFilter::All, |_| Propagation::Continue);
+        bus.clear();
+        let invoked = bus.emit(&Event::Mouse(MouseEvent::Enter));
+        assert_eq!(invoked, 0);
+    }
+
+    #[test]
+    fn err_emit_to_category_with_no_matching_handler() {
+        let mut bus = EventBus::new();
+        // Subscribe only to Window events
+        bus.subscribe(EventFilter::Category(EventCategory::Window), |_| Propagation::Continue);
+        // Emit a Mouse event — no matching handler
+        let invoked = bus.emit(&Event::Mouse(MouseEvent::Leave));
+        assert_eq!(invoked, 0);
+    }
+
+    #[test]
+    fn err_unsubscribe_never_subscribed_fails() {
+        let mut bus = EventBus::new();
+        let fake = HandlerId::next();
+        assert!(bus.unsubscribe(fake).is_err());
+    }
 }

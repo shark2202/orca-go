@@ -824,4 +824,105 @@ mod tests {
         assert_eq!(destroyed.len(), 4);
         assert_eq!(mgr.alive_count(), 0);
     }
+
+    // ─── Error-path tests ───
+
+    #[test]
+    fn err_create_rejects_empty_title() {
+        let mut mgr = WindowManager::new();
+        let cfg = WindowConfig::new("", WindowKind::MainFrame);
+        let result = mgr.create(cfg);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_create_rejects_zero_width() {
+        let mut mgr = WindowManager::new();
+        let cfg = WindowConfig::new("W", WindowKind::MainFrame).with_size(0, 100);
+        assert!(mgr.create(cfg).is_err());
+    }
+
+    #[test]
+    fn err_create_child_nonexistent_parent() {
+        let mut mgr = WindowManager::new();
+        let fake_parent = WindowId::next();
+        let cfg = WindowConfig::new("Child", WindowKind::Panel).with_size(100, 100);
+        let result = mgr.create_child(cfg, fake_parent);
+        // Parent doesn't exist → WindowNotFound
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_create_child_destroyed_parent() {
+        let mut mgr = WindowManager::new();
+        let parent_id = mgr.create(
+            WindowConfig::new("Parent", WindowKind::MainFrame).with_size(200, 200)
+        ).unwrap();
+        // Destroy the parent first
+        mgr.destroy(parent_id).unwrap();
+        // Now try to create a child under the destroyed parent
+        let cfg = WindowConfig::new("Child", WindowKind::Panel).with_size(100, 100);
+        let result = mgr.create_child(cfg, parent_id);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_window_show_after_destroy_fails() {
+        let mut w = Window::new(WindowConfig::new("W", WindowKind::MainFrame));
+        w.show().unwrap();
+        w.destroy().unwrap();
+        // Cannot show a destroyed window
+        let result = w.show();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_window_double_destroy_fails() {
+        let mut w = Window::new(WindowConfig::new("W", WindowKind::MainFrame));
+        w.destroy().unwrap();
+        // Second destroy should fail (Destroyed → Destroyed is invalid)
+        let result = w.destroy();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_window_hide_after_destroy_fails() {
+        let mut w = Window::new(WindowConfig::new("W", WindowKind::MainFrame));
+        w.show().unwrap();
+        w.destroy().unwrap();
+        let result = w.hide();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_mgr_destroy_nonexistent_returns_err() {
+        let mut mgr = WindowManager::new();
+        let fake_id = WindowId::next();
+        assert!(mgr.destroy(fake_id).is_err());
+    }
+
+    #[test]
+    fn err_state_visible_to_visible_is_ok() {
+        // Visible → Visible should succeed (idempotent show)
+        let result = WindowState::Visible.transition_to(WindowState::Visible);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn err_state_destroyed_to_minimized_fails() {
+        let result = WindowState::Destroyed.transition_to(WindowState::Minimized);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_state_destroyed_to_maximized_fails() {
+        let result = WindowState::Destroyed.transition_to(WindowState::Maximized);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_state_destroyed_to_hidden_fails() {
+        let result = WindowState::Destroyed.transition_to(WindowState::Hidden);
+        assert!(result.is_err());
+    }
 }

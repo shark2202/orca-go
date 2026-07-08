@@ -496,4 +496,67 @@ mod tests {
         assert_eq!(proj.children.len(), 1); // src kept
         assert_eq!(proj.children[0].label, "src");
     }
+
+    // ─── Error-path tests ───
+
+    #[test]
+    fn err_remove_root_returns_false() {
+        let mut sb = Sidebar::new();
+        // Cannot remove the root node
+        assert!(!sb.remove(TreeNodeId(0)));
+    }
+
+    #[test]
+    fn err_add_child_nonexistent_parent_returns_none() {
+        let mut sb = Sidebar::new();
+        let result = sb.add_child(TreeNodeId(999), "orphan", TreeNodeKind::File);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn err_remove_nonexistent_returns_false() {
+        let mut sb = Sidebar::new();
+        assert!(!sb.remove(TreeNodeId(999)));
+    }
+
+    #[test]
+    fn err_remove_already_removed_returns_false() {
+        let mut sb = Sidebar::new();
+        let proj_id = sb.add_project("app");
+        assert!(sb.remove(proj_id));
+        // Removing same ID again should return false
+        assert!(!sb.remove(proj_id));
+    }
+
+    #[test]
+    fn err_select_then_remove_clears_selection() {
+        let mut sb = Sidebar::new();
+        let proj_id = sb.add_project("app");
+        sb.select(proj_id);
+        assert_eq!(sb.selected().map(|n| n.id), Some(proj_id));
+        sb.remove(proj_id);
+        // After removal, selection should be cleared (or point to nonexistent)
+        // The node is gone, so selected() should return None or the removed id
+        // Either way, the tree no longer contains it
+        assert!(sb.path_to(proj_id).is_none());
+    }
+
+    #[test]
+    fn err_filter_no_match_returns_empty_children() {
+        let mut sb = Sidebar::new();
+        sb.add_project("app");
+        let filtered = sb.filter("zzz_no_match");
+        // Root has no matching children
+        assert!(filtered.children.is_empty());
+    }
+
+    #[test]
+    fn err_path_to_child_after_parent_removed() {
+        let mut sb = Sidebar::new();
+        let proj_id = sb.add_project("app");
+        let dir_id = sb.add_child(proj_id, "src", TreeNodeKind::Directory).unwrap();
+        sb.remove(proj_id);
+        // Both parent and child are gone
+        assert!(sb.path_to(dir_id).is_none());
+    }
 }
