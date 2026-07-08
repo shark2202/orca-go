@@ -17,7 +17,7 @@ use project::ProjectManager;
 use rpc::{RpcClientError, RpcRequest};
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::{Cli, Commands, ProjectCmd};
+use crate::cli::{Cli, Commands, ProjectCmd, TerminalCmd};
 
 #[allow(dead_code)]
 const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -36,7 +36,10 @@ async fn main() {
         Commands::Status { json } => {
             run_status_cli(json).await;
         }
-        Commands::Terminal(_) | Commands::Browser(_) | Commands::Desktop(_) | Commands::Computer(_) => {
+        Commands::Terminal(cmd) => {
+            run_terminal_cli(cmd).await;
+        }
+        Commands::Browser(_) | Commands::Desktop(_) | Commands::Computer(_) => {
             eprintln!("not implemented yet — planned for future change");
             std::process::exit(1);
         }
@@ -444,6 +447,95 @@ async fn run_status_cli(json: bool) {
         Err(e) => {
             eprintln!("error: {e}");
             std::process::exit(1);
+        }
+    }
+}
+
+async fn run_terminal_cli(cmd: TerminalCmd) {
+    match cmd {
+        TerminalCmd::Create { rows, cols, json } => {
+            let params = serde_json::json!({"rows": rows, "cols": cols});
+            match send_rpc("terminal.create", params).await {
+                Ok(result) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                    } else {
+                        println!("session_id: {}", result["session_id"].as_str().unwrap_or("?"));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        TerminalCmd::Write { session_id, data, json } => {
+            let params = serde_json::json!({"session_id": session_id, "data": data});
+            match send_rpc("terminal.write", params).await {
+                Ok(result) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                    } else {
+                        println!("bytes_written: {}", result["bytes_written"]);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        TerminalCmd::Read { session_id, json } => {
+            let params = serde_json::json!({"session_id": session_id});
+            match send_rpc("terminal.read", params).await {
+                Ok(result) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                    } else {
+                        let content = result["content"].as_str().unwrap_or("");
+                        if !content.is_empty() {
+                            println!("{content}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        TerminalCmd::Dump { session_id, json } => {
+            let params = serde_json::json!({"session_id": session_id});
+            match send_rpc("terminal.dump", params).await {
+                Ok(result) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                    } else {
+                        let content = result["content"].as_str().unwrap_or("");
+                        println!("{content}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        TerminalCmd::Kill { session_id, json } => {
+            let params = serde_json::json!({"session_id": session_id});
+            match send_rpc("terminal.kill", params).await {
+                Ok(result) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                    } else {
+                        println!("killed session: {session_id}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
     }
 }

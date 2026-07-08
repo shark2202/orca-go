@@ -80,13 +80,49 @@ pub enum ProjectCmd {
     },
 }
 
-#[allow(dead_code)]
 #[derive(Subcommand, Debug)]
-/// Terminal subcommands (placeholder for future implementation).
+/// Terminal session management.
 pub enum TerminalCmd {
-    /// Placeholder — not implemented in C1
-    #[command(external_subcommand)]
-    Other(Vec<String>),
+    /// Create a new terminal session
+    Create {
+        #[arg(long, default_value_t = 24)]
+        rows: u16,
+        #[arg(long, default_value_t = 80)]
+        cols: u16,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write data to a terminal session
+    Write {
+        #[arg(long)]
+        session_id: String,
+        /// Data to write (\\r for Enter)
+        #[arg(long)]
+        data: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read output from a terminal session
+    Read {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dump full terminal screen content
+    Dump {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Kill a terminal session
+    Kill {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[allow(dead_code)]
