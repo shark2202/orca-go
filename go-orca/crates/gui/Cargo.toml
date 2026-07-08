@@ -1,0 +1,25 @@
+[package]
+name = "gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+paths = { path = "../paths" }
+project = { path = "../project" }
+image = "0.25"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+bitflags = "2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+default = []
+wx_native = ["dep:wxdragon"]
+
+[dependencies.wxdragon]
+version = "0.9"
+optional = true

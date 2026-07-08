@@ -1,3 +1,8 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
 # Compiled binaries
 go-orca
 go-orca-cef

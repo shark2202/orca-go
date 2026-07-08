@@ -1,0 +1,12 @@
+[package]
+name = "paths"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+cfg-if = "1"
+
+[dev-dependencies]
+tempfile.workspace = true
