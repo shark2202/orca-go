@@ -25,7 +25,7 @@ $env:PATH += ";C:\orca"
 [Environment]::SetEnvironmentVariable("PATH", $env:PATH + ";C:\orca", "User")
 
 # 步骤3: 验证
-orca --version
+go-orca --version
 # 输出: orca 0.1.0
 ```
 
@@ -44,7 +44,7 @@ sudo cp orca-0.1.0-x86_64-linux/usr/lib/systemd/system/orca.service /usr/lib/sys
 sudo systemctl daemon-reload
 
 # 步骤4: 验证
-orca --version
+go-orca --version
 ```
 
 ### 2.3 macOS
@@ -57,7 +57,7 @@ orca --version
 brew install orca
 
 # 验证
-orca --version
+go-orca --version
 ```
 
 ## 3. cargo install 安装
@@ -91,7 +91,7 @@ cargo build --release
 cargo test
 
 # 安装到系统路径
-sudo cp target/release/orca /usr/local/bin/
+sudo cp target/release/go-orca /usr/local/bin/
 
 # 或用 cargo install
 cargo install --path crates/daemon
@@ -103,31 +103,31 @@ cargo install --path crates/daemon
 
 ```bash
 # 1. 版本检查
-orca --version
+go-orca --version
 # 预期: orca 0.1.0
 
 # 2. 帮助信息
-orca --help
+go-orca --help
 # 预期: 显示所有子命令 (serve, project, status, terminal, browser, desktop, computer)
 
 # 3. 启动守护进程
-orca serve
+go-orca serve
 # 预期: 前台运行，输出监听 socket 路径
 
 # 4. 另一终端检查状态
-orca status
+go-orca status
 # 预期: 返回 daemon 运行状态
 
 # 5. 创建测试项目
-orca project create --name test --cwd /tmp --headless --json
+go-orca project create --name test --cwd /tmp --headless --json
 # 预期: 返回项目 JSON
 
 # 6. 列出项目
-orca project list --json
+go-orca project list --json
 # 预期: [{"name":"test","cwd":"/tmp","headless":true,...}]
 
 # 7. 清理
-orca project delete --name test --json
+go-orca project delete --name test --json
 ```
 
 ## 6. 卸载

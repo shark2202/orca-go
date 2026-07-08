@@ -40,7 +40,7 @@
 | 源文件 | 39 src + 2 test |
 | 代码行 | 7,924 LoC |
 | 测试 | 212 passed |
-| 二进制 | `orca` (daemon) |
+| 二进制 | `go-orca` (daemon) |
 
 ### 接口
 

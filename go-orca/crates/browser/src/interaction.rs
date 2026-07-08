@@ -234,4 +234,68 @@ mod tests {
         };
         assert!(resolve_backend_node_id(&snap, 1).is_err());
     }
+
+    // ── Edge-case tests ──
+
+    #[test]
+    fn test_edge_resolve_empty_snapshot_nodes() {
+        // Snapshot with zero nodes: any element_ref should fail
+        let snap = Snapshot {
+            nodes: vec![],
+            total_nodes: 0,
+            truncated: false,
+            url: None,
+            title: None,
+        };
+        assert!(resolve_backend_node_id(&snap, 1).is_err());
+        assert!(resolve_backend_node_id(&snap, 0).is_err());
+    }
+
+    #[test]
+    fn test_edge_resolve_element_ref_zero_is_invalid() {
+        // element_ref is 1-based; ref 0 should not match any node
+        let snap = Snapshot {
+            nodes: vec![make_snapshot_node(Some(1), Some(42))],
+            total_nodes: 1,
+            truncated: false,
+            url: None,
+            title: None,
+        };
+        assert!(resolve_backend_node_id(&snap, 0).is_err());
+    }
+
+    #[test]
+    fn test_edge_resolve_ignored_node_has_no_element_ref() {
+        // An ignored node should have element_ref=None and not be resolvable
+        let ignored_node = SnapshotNode {
+            element_ref: None, // ignored nodes get no element_ref
+            role: Some("generic".into()),
+            name: None,
+            value: None,
+            ignored: true,
+            backend_node_id: Some(42),
+            child_refs: vec![],
+        };
+        let snap = Snapshot {
+            nodes: vec![ignored_node],
+            total_nodes: 1,
+            truncated: false,
+            url: None,
+            title: None,
+        };
+        assert!(resolve_backend_node_id(&snap, 1).is_err());
+    }
+
+    #[test]
+    fn test_edge_resolve_large_element_ref_out_of_range() {
+        // Very large element_ref that doesn't exist
+        let snap = Snapshot {
+            nodes: vec![make_snapshot_node(Some(1), Some(42))],
+            total_nodes: 1,
+            truncated: false,
+            url: None,
+            title: None,
+        };
+        assert!(resolve_backend_node_id(&snap, usize::MAX).is_err());
+    }
 }

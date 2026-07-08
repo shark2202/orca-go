@@ -16,15 +16,15 @@ Orca 是终端 + 浏览器 + GUI 自动化测试工作台，提供两种交互�
 ### 2.1 全局
 
 ```bash
-orca --version          # 显示版本号
-orca --help             # 显示帮助
+go-orca --version          # 显示版本号
+go-orca --help             # 显示帮助
 ```
 
 ### 2.2 serve — 启动守护进程
 
 ```bash
-orca serve              # 前台运行
-orca serve --fork       # 后台运行 (仅 Unix，使用 daemonize)
+go-orca serve              # 前台运行
+go-orca serve --fork       # 后台运行 (仅 Unix，使用 daemonize)
 ```
 
 **行为**:
@@ -36,8 +36,8 @@ orca serve --fork       # 后台运行 (仅 Unix，使用 daemonize)
 ### 2.3 status — 查询状态
 
 ```bash
-orca status             # 人类可读格式
-orca status --json      # JSON 格式
+go-orca status             # 人类可读格式
+go-orca status --json      # JSON 格式
 ```
 
 **输出示例**:
@@ -59,7 +59,7 @@ orca status --json      # JSON 格式
 #### project create
 
 ```bash
-orca project create \
+go-orca project create \
   --name my-project \
   --cwd /path/to/project \
   --headless \
@@ -86,14 +86,14 @@ orca project create \
 #### project list
 
 ```bash
-orca project list           # 表格格式
-orca project list --json    # JSON 格式
+go-orca project list           # 表格格式
+go-orca project list --json    # JSON 格式
 ```
 
 #### project update
 
 ```bash
-orca project update \
+go-orca project update \
   --name my-project \
   --cwd /new/path \
   --headless=false \
@@ -110,13 +110,13 @@ orca project update \
 #### project delete
 
 ```bash
-orca project delete --name my-project --json
+go-orca project delete --name my-project --json
 ```
 
 ### 2.5 terminal — 终端命令 (C2)
 
 ```bash
-orca terminal <subcommand>   # 占位符，C2 阶段扩展
+go-orca terminal <subcommand>   # 占位符，C2 阶段扩展
 ```
 
 **已实现功能** (terminal 库内部):
@@ -129,7 +129,7 @@ orca terminal <subcommand>   # 占位符，C2 阶段扩展
 ### 2.6 browser — 浏览器命令 (C3)
 
 ```bash
-orca browser <subcommand>    # 占位符，C3 阶段扩展
+go-orca browser <subcommand>    # 占位符，C3 阶段扩展
 ```
 
 **已实现功能** (browser 库内部):
@@ -141,13 +141,13 @@ orca browser <subcommand>    # 占位符，C3 阶段扩展
 ### 2.7 desktop — 桌面命令 (C5)
 
 ```bash
-orca desktop <subcommand>    # 占位符
+go-orca desktop <subcommand>    # 占位符
 ```
 
 ### 2.8 computer — Computer-use 命令 (C5)
 
 ```bash
-orca computer <subcommand>   # 占位符
+go-orca computer <subcommand>   # 占位符
 ```
 
 ## 3. RPC 接口
@@ -227,30 +227,30 @@ echo '{"jsonrpc":"2.0","id":1,"method":"project.list","params":{}}' | \
 
 ```bash
 # 1. 启动 daemon
-orca serve &
+go-orca serve &
 
 # 2. 创建项目
-orca project create --name webapp --cwd ~/projects/webapp --json
+go-orca project create --name webapp --cwd ~/projects/webapp --json
 
 # 3. 启动终端会话 (通过 RPC)
 echo '{"jsonrpc":"2.0","id":1,"method":"terminal.start","params":{"project":"webapp"}}' | \
   socat - UNIX-CONNECT:$HOME/.local/share/orca/orca.sock
 
 # 4. 查看状态
-orca status --json
+go-orca status --json
 
 # 5. 清理
-orca project delete --name webapp --json
+go-orca project delete --name webapp --json
 ```
 
 ### 4.2 浏览器自动化
 
 ```bash
 # 1. 启动 daemon
-orca serve &
+go-orca serve &
 
 # 2. 创建 headless 项目
-orca project create --name scrape --cwd /tmp --headless --json
+go-orca project create --name scrape --cwd /tmp --headless --json
 
 # 3. 启动浏览器 (通过 RPC)
 echo '{"jsonrpc":"2.0","id":1,"method":"browser.launch","params":{"url":"https://example.com"}}' | \
@@ -261,7 +261,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"browser.launch","params":{"url":"https:/
 
 ```bash
 # GUI 模式直接启动 (iced 框架)
-orca serve
+go-orca serve
 # GUI 窗口自动显示，含:
 # - Workspace 面板 (项目列表 + 会话管理)
 # - Terminal 标签 (嵌入式 PTY)

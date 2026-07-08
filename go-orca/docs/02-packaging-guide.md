@@ -8,7 +8,7 @@ Orca 采用 **单二进制 + 配置目录** 的打包模型，无额外动态依
 
 | 组成 | 内容 |
 |------|------|
-| 主二进制 | `orca` (release build) |
+| 主二进制 | `go-orca` (release build) |
 | 配置目录 | `$ORCA_HOME/` (运行时自动创建) |
 | 数据文件 | `projects.json`, `orca.sock` (运行时生成) |
 
@@ -21,10 +21,10 @@ cd go-orca
 cargo build --release
 
 # 步骤2: Strip (Linux/macOS)
-strip target/release/orca
+strip target/release/go-orca
 
 # 步骤3: 验证二进制
-./target/release/orca --version
+./target/release/go-orca --version
 # 输出: orca 0.1.0
 ```
 
@@ -92,13 +92,13 @@ orca-0.1.0-x86_64-linux.tar.gz
 ```bash
 # 构建
 cargo build --release --target aarch64-apple-darwin  # 或 x86_64
-strip target/release/orca
+strip target/release/go-orca
 
 # 创建 .app 结构 (CEF 嵌入需要)
 mkdir -p Orca.app/Contents/MacOS
 mkdir -p Orca.app/Contents/Frameworks
 mkdir -p Orca.app/Contents/Resources
-cp target/release/orca Orca.app/Contents/MacOS/
+cp target/release/go-orca Orca.app/Contents/MacOS/
 
 # Info.plist (见附录 A)
 cp docs/Info.plist Orca.app/Contents/
@@ -127,10 +127,10 @@ cargo install --git <repo-url> --branch feature/20260708/rust-daemon-core
 
 | 校验项 | 命令 | 预期 |
 |--------|------|------|
-| 版本号 | `orca --version` | `orca 0.1.0` |
-| 启动 | `orca serve` | 无报错，监听 socket |
-| 状态 | `orca status` | 返回 JSON 状态 |
-| 项目管理 | `orca project list --json` | 返回 `[]` 或项目列表 |
+| 版本号 | `go-orca --version` | `go-orca 0.1.0` |
+| 启动 | `go-orca serve` | 无报错，监听 socket |
+| 状态 | `go-orca status` | 返回 JSON 状态 |
+| 项目管理 | `go-orca project list --json` | 返回 `[]` 或项目列表 |
 | 测试 | `cargo test --release` | 212 passed, 0 failed |
 
 ## 6. 版本号规则
@@ -138,7 +138,7 @@ cargo install --git <repo-url> --branch feature/20260708/rust-daemon-core
 遵循 workspace `Cargo.toml` 中的 `workspace.package.version`：
 - 当前: `0.1.0`
 - 格式: `MAJOR.MINOR.PATCH` (SemVer)
-- 包名格式: `orca-{version}-{arch}-{platform}.{ext}`
+- 包名格式: `go-orca-{version}-{arch}-{platform}.{ext}`
 
 ---
 
@@ -154,7 +154,7 @@ cargo install --git <repo-url> --branch feature/20260708/rust-daemon-core
     <key>CFBundleIdentifier</key><string>com.orca.daemon</string>
     <key>CFBundleVersion</key><string>0.1.0</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleExecutable</key><string>orca</string>
+    <key>CFBundleExecutable</key><string>go-orca</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSMinimumSystemVersion</key><string>10.15</string>
 </dict>

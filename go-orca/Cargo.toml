@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/paths", "crates/project", "crates/daemon", "crates/browser", "crates/terminal", "crates/gui", "crates/cef-bridge"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+thiserror = "1"
+scopeguard = "1"
+tempfile = "3"
+assert_cmd = "2"
+predicates = "3"
+chromiumoxide = { version = "0.7", features = ["tokio-runtime"] }
+futures = "0.3"

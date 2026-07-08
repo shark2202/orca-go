@@ -36,14 +36,14 @@ git checkout feature/20260708/rust-daemon-core
 
 ```bash
 cargo build
-# 产物: target/debug/orca.exe
+# 产物: target/debug/go-orca.exe
 ```
 
 ### 3.2 Release 构建（生产用）
 
 ```bash
 cargo build --release
-# 产物: target/release/orca.exe
+# 产物: target/release/go-orca.exe
 # 优化: LTO + strip 自动由 profile.release 控制
 ```
 
@@ -73,8 +73,8 @@ cargo build --release --target x86_64-unknown-linux-gnu
 
 | 产物 | 路径 | 说明 |
 |------|------|------|
-| `orca` (debug) | `target/debug/orca[.exe]` | 含调试符号，体积 ~3.5 MB |
-| `orca` (release) | `target/release/orca[.exe]` | 优化二进制，体积 ~1.5-2 MB |
+| `go-orca` (debug) | `target/debug/go-orca[.exe]` | 含调试符号，体积 ~3.5 MB |
+| `go-orca` (release) | `target/release/go-orca[.exe]` | 优化二进制，体积 ~1.5-2 MB |
 | 库 (.rlib) | `target/{debug,release}/deps/` | 各 crate 编译中间产物 |
 
 ## 5. 测试

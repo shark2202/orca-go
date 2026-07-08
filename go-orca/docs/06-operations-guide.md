@@ -7,7 +7,7 @@
 ### 1.1 前台模式（开发/调试）
 
 ```bash
-orca serve
+go-orca serve
 # Ctrl+C 退出
 # 日志输出到 stdout/stderr
 ```
@@ -16,16 +16,16 @@ orca serve
 
 ```bash
 # 启动
-orca serve --fork
+go-orca serve --fork
 
 # 验证
-orca status
+go-orca status
 # 输出: running=true, pid=xxxxx
 
 # 停止
 kill $(cat $ORCA_HOME/orca.pid)
 # 或
-pkill -f "orca serve"
+pkill -f "go-orca serve"
 ```
 
 ### 1.3 systemd 服务（Linux 生产推荐）
@@ -75,7 +75,7 @@ sudo systemctl start orca        # 启动
 sudo systemctl stop orca         # 停止
 sudo systemctl restart orca      # 重启
 sudo systemctl status orca       # 状态
-journalctl -u orca -f            # 实时日志
+journalctl -u go-orca -f            # 实时日志
 ```
 
 ### 1.4 Windows 服务（nssm）
@@ -102,7 +102,7 @@ nssm remove Orca
 
 ```bash
 # 方式1: CLI
-orca status --json
+go-orca status --json
 # 检查 "running": true
 
 # 方式2: Socket 探测
@@ -134,11 +134,11 @@ $ORCA_HOME/logs/orca.log
 tail -f $ORCA_HOME/logs/orca.log
 
 # systemd 日志
-journalctl -u orca --since "1 hour ago"
+journalctl -u go-orca --since "1 hour ago"
 
 # 按级别过滤
-journalctl -u orca -p err          # 仅错误
-journalctl -u orca -p warning      # 警告及以上
+journalctl -u go-orca -p err          # 仅错误
+journalctl -u go-orca -p warning      # 警告及以上
 ```
 
 ### 2.4 监控指标（推荐 Prometheus + Grafana）
@@ -171,14 +171,14 @@ ls -la $ORCA_HOME/
 # 确保 orca 用户有读写权限
 
 # 检查3: 前台启动看详细错误
-RUST_LOG=debug orca serve
+RUST_LOG=debug go-orca serve
 ```
 
 #### Socket 连接被拒
 
 ```bash
 # 确认 daemon 运行
-orca status
+go-orca status
 
 # 确认 socket 文件存在
 ls -la $ORCA_HOME/orca.sock
@@ -227,13 +227,13 @@ echo '[]' > $ORCA_HOME/projects.json
 
 ```bash
 # 最大日志级别
-RUST_LOG=trace orca serve
+RUST_LOG=trace go-orca serve
 
 # 仅特定模块
-RUST_LOG=orca::terminal=trace,orca::browser=debug orca serve
+RUST_LOG=orca::terminal=trace,orca::browser=debug go-orca serve
 
 # tokio 运行时调试
-RUST_LOG=tokio=trace orca serve
+RUST_LOG=tokio=trace go-orca serve
 ```
 
 ## 4. 备份与恢复
@@ -255,13 +255,13 @@ cp $ORCA_HOME/projects.json orca-projects-$(date +%Y%m%d).json
 
 ```bash
 # 停止 daemon
-orca status && kill $(cat $ORCA_HOME/orca.pid)
+go-orca status && kill $(cat $ORCA_HOME/orca.pid)
 
 # 恢复数据
 tar xzf orca-backup-20260708.tar.gz -C $ORCA_HOME
 
 # 重启
-orca serve --fork
+go-orca serve --fork
 ```
 
 ### 4.3 projects.json 损坏修复
@@ -304,7 +304,7 @@ sudo mv /usr/local/bin/orca.new /usr/local/bin/orca
 sudo systemctl restart orca
 
 # 5. 验证
-orca --version
+go-orca --version
 ```
 
 ### 5.2 数据迁移
@@ -332,7 +332,7 @@ chgrp orca-users $ORCA_HOME/orca.sock
 
 ### 6.2 最小权限原则
 
-- 运行用户: 专用 `orca` 用户，非 root
+- 运行用户: 专用 `go-orca` 用户，非 root
 - 文件系统: 仅 `$ORCA_HOME` 可写
 - 网络: 仅 Unix socket，无 TCP 监听
 - PTY: 仅启动指定 shell，无 sudo
@@ -377,8 +377,8 @@ echo '{"jsonrpc":"2.0","id":1,"method":"system.history","params":{"limit":100}}'
 
 | 频率 | 操作 | 命令 |
 |------|------|------|
-| 每日 | 健康检查 | `orca status` |
-| 每日 | 日志巡检 | `journalctl -u orca -p err --since today` |
+| 每日 | 健康检查 | `go-orca status` |
+| 每日 | 日志巡检 | `journalctl -u go-orca -p err --since today` |
 | 每周 | 备份 | `tar czf orca-backup-$(date +%Y%m%d).tar.gz -C $ORCA_HOME projects.json` |
 | 每周 | 磁盘检查 | `du -sh $ORCA_HOME` |
 | 每月 | 版本升级 | 按升级流程操作 |
