@@ -381,4 +381,70 @@ mod tests {
         assert_eq!(remaining, 2); // fetch_sub returns old value
         assert_eq!(app.window_count(), 1);
     }
+
+    // ─── R6: App integration tests ───
+
+    #[test]
+    fn app_config_custom_values() {
+        let cfg = AppConfig {
+            title: "custom".into(),
+            width: 1920,
+            height: 1080,
+            pos_x: 100,
+            pos_y: 200,
+        };
+        let app = OrcaApp::new(cfg).unwrap();
+        assert_eq!(app.config().title, "custom");
+        assert_eq!(app.config().width, 1920);
+        assert_eq!(app.config().height, 1080);
+    }
+
+    #[test]
+    fn app_init_sets_running() {
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        assert_eq!(app.state(), AppState::Uninitialized);
+        app.init().unwrap();
+        assert_eq!(app.state(), AppState::Running);
+    }
+
+    #[test]
+    fn app_shutdown_prevents_window_creation() {
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        app.init().unwrap();
+        app.shutdown().unwrap();
+        assert!(!app.state().can_create_windows());
+    }
+
+    #[test]
+    fn app_register_window_increments() {
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        app.init().unwrap();
+        assert_eq!(app.window_count(), 0);
+        app.register_window().unwrap();
+        assert_eq!(app.window_count(), 1);
+    }
+
+    #[test]
+    fn app_state_transition_uninitialized_to_running() {
+        let result = AppState::Uninitialized.transition_to(AppState::Running);
+        assert_eq!(result.unwrap(), AppState::Running);
+    }
+
+    #[test]
+    fn app_state_transition_running_to_shutdown() {
+        let result = AppState::Running.transition_to(AppState::Shutdown);
+        assert_eq!(result.unwrap(), AppState::Shutdown);
+    }
+
+    #[test]
+    fn app_state_transition_shutdown_to_running_fails() {
+        let result = AppState::Shutdown.transition_to(AppState::Running);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn app_config_default_title() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.title, "go-orca");
+    }
 }

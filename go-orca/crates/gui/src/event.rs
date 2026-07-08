@@ -128,6 +128,7 @@ pub enum KeyCode {
 
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    /// Bitflags for keyboard modifier keys.
     pub struct KeyModifiers: u8 {
         const NONE   = 0;
         const SHIFT  = 1 << 0;

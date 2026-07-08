@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use serde_json::Value;
 use tokio::sync::RwLock;
 
-use crate::rpc::{RpcError, RpcRequest, RpcResponse};
+use crate::rpc::{RpcError, RpcErrorCode, RpcRequest, RpcResponse};
 
 /// A handler processes a single RPC method group.
 #[async_trait::async_trait]
@@ -21,6 +22,11 @@ pub struct HandlerRegistry {
 impl HandlerRegistry {
     /// Create an empty handler registry.
     pub fn new() -> Self {
+        Self {
+            exact: HashMap::new(),
+            prefix: Vec::new(),
+        }
+    }
 
     /// Register a handler for an exact method name match.
     pub fn register_exact(&mut self, method: &str, handler: Arc<dyn Handler>) {
@@ -84,6 +90,12 @@ pub struct DaemonState {
 impl DaemonState {
     /// Create daemon state with the given project manager.
     pub fn new(projects: project::ProjectManager) -> Self {
+        Self {
+            projects: RwLock::new(projects),
+            started_at: chrono::Utc::now(),
+            active_connections: AtomicU64::new(0),
+        }
+    }
 
     /// Return seconds since the daemon started.
     pub fn uptime_secs(&self) -> u64 {
@@ -279,9 +291,9 @@ mod tests {
 
     #[test]
     fn daemon_state_new_initializes() {
-        let pm = project::ProjectManager::new(paths::OrcaHome::from(
+        let pm = project::ProjectManager::new(
             std::env::temp_dir().join("test_daemon_new"),
-        ));
+        );
         let state = DaemonState::new(pm);
         assert_eq!(
             state.active_connections.load(std::sync::atomic::Ordering::Relaxed),
@@ -293,9 +305,9 @@ mod tests {
 
     #[test]
     fn daemon_state_uptime_secs_non_negative() {
-        let pm = project::ProjectManager::new(paths::OrcaHome::from(
+        let pm = project::ProjectManager::new(
             std::env::temp_dir().join("test_daemon_uptime"),
-        ));
+        );
         let state = DaemonState::new(pm);
         // uptime should be >= 0 immediately after creation
         assert!(state.uptime_secs() < 5, "uptime should be near zero right after creation");

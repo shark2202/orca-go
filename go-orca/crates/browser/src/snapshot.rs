@@ -216,4 +216,53 @@ mod tests {
         });
         assert_eq!(result, Some("hello".to_string()));
     }
+
+    // ── Edge-case tests ──
+
+    #[test]
+    fn test_edge_snapshot_empty_nodes_with_truncated_flag() {
+        // A snapshot with 0 nodes but truncated=true (e.g. page too large)
+        let snap = Snapshot {
+            nodes: vec![],
+            total_nodes: 0,
+            truncated: true,
+            url: Some("about:blank".into()),
+            title: None,
+        };
+        assert!(snap.nodes.is_empty());
+        assert!(snap.truncated);
+        assert_eq!(snap.total_nodes, 0);
+    }
+
+    #[test]
+    fn test_edge_snapshot_node_with_all_none_fields() {
+        // A node with all optional fields set to None
+        let node = SnapshotNode {
+            element_ref: None,
+            role: None,
+            name: None,
+            value: None,
+            ignored: false,
+            backend_node_id: None,
+            child_refs: vec![],
+        };
+        assert!(node.element_ref.is_none());
+        assert!(node.backend_node_id.is_none());
+        assert!(node.role.is_none());
+    }
+
+    #[test]
+    fn test_edge_snapshot_node_deep_child_refs_chain() {
+        // Node with deeply nested child_refs (large chain)
+        let deep_node = SnapshotNode {
+            element_ref: Some(100),
+            role: Some("generic".into()),
+            name: None,
+            value: None,
+            ignored: false,
+            backend_node_id: Some(200),
+            child_refs: vec![Some(99), Some(98), Some(97)], // refs to other nodes
+        };
+        assert_eq!(deep_node.child_refs.len(), 3);
+    }
 }

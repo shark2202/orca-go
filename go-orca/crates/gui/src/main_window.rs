@@ -8,6 +8,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+/// Errors that can occur during window operations.
 pub enum WindowError {
     #[error("window not created")]
     NotCreated,
@@ -27,8 +28,11 @@ pub enum TabKind {
 
 /// Represents a tab in the notebook.
 pub struct Tab {
+    /// Unique identifier.
     pub id: String,
+    /// Display title.
     pub title: String,
+    /// Item kind/type.
     pub kind: TabKind,
 }
 

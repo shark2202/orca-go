@@ -8,10 +8,15 @@ use std::collections::HashSet;
 /// A single cell in the terminal grid.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cell {
+    /// The character to display.
     pub ch: char,
+    /// Foreground color.
     pub fg: Color,
+    /// Background color.
     pub bg: Color,
+    /// Whether the character is bold.
     pub bold: bool,
+    /// Whether the character is underlined.
     pub underline: bool,
 }
 
@@ -30,40 +35,65 @@ impl Default for Cell {
 /// Simplified color representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color {
+    /// Red component (0–255).
     pub r: u8,
+    /// Green component (0–255).
     pub g: u8,
+    /// Blue component (0–255).
     pub b: u8,
 }
 
 impl Color {
+    /// Create a new instance with default values.
     pub fn new(r: u8, g: u8, b: u8) -> Self { Self { r, g, b } }
+    /// Return the default foreground color.
     pub fn default_fg() -> Self { Self::new(204, 204, 204) }
+    /// Return the default background color.
     pub fn default_bg() -> Self { Self::new(30, 30, 30) }
 
     // ANSI 16-color palette
+    /// Ansi black.
     pub fn ansi_black()       -> Self { Self::new(0, 0, 0) }
+    /// Ansi red.
     pub fn ansi_red()         -> Self { Self::new(205, 0, 0) }
+    /// Ansi green.
     pub fn ansi_green()       -> Self { Self::new(0, 205, 0) }
+    /// Ansi yellow.
     pub fn ansi_yellow()      -> Self { Self::new(205, 205, 0) }
+    /// Ansi blue.
     pub fn ansi_blue()        -> Self { Self::new(0, 0, 238) }
+    /// Ansi magenta.
     pub fn ansi_magenta()     -> Self { Self::new(205, 0, 205) }
+    /// Ansi cyan.
     pub fn ansi_cyan()        -> Self { Self::new(0, 205, 205) }
+    /// Ansi white.
     pub fn ansi_white()       -> Self { Self::new(229, 229, 229) }
+    /// Ansi bright black.
     pub fn ansi_bright_black()  -> Self { Self::new(127, 127, 127) }
+    /// Ansi bright red.
     pub fn ansi_bright_red()    -> Self { Self::new(255, 0, 0) }
+    /// Ansi bright green.
     pub fn ansi_bright_green()  -> Self { Self::new(0, 255, 0) }
+    /// Ansi bright yellow.
     pub fn ansi_bright_yellow() -> Self { Self::new(255, 255, 0) }
+    /// Ansi bright blue.
     pub fn ansi_bright_blue()   -> Self { Self::new(92, 92, 255) }
+    /// Ansi bright magenta.
     pub fn ansi_bright_magenta()-> Self { Self::new(255, 0, 255) }
+    /// Ansi bright cyan.
     pub fn ansi_bright_cyan()   -> Self { Self::new(0, 255, 255) }
+    /// Ansi bright white.
     pub fn ansi_bright_white()  -> Self { Self::new(255, 255, 255) }
 }
 
 /// Cursor position in the terminal grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
+    /// The row field.
     pub row: usize,
+    /// The col field.
     pub col: usize,
+    /// The visible field.
     pub visible: bool,
 }
 
@@ -76,7 +106,9 @@ impl Default for Cursor {
 /// A text selection range in the terminal grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
+    /// The start field.
     pub start: (usize, usize), // (row, col)
+    /// The end field.
     pub end: (usize, usize),   // (row, col) inclusive
 }
 
@@ -170,7 +202,9 @@ impl TerminalRenderer {
         self.mark_all_dirty();
     }
 
+    /// Cols.
     pub fn cols(&self) -> usize { self.cols }
+    /// Rows.
     pub fn rows(&self) -> usize { self.rows }
 
     // ─── Cursor ───

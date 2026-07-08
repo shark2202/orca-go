@@ -5,6 +5,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+/// Errors that can occur during tab operations.
 pub enum TabError {
     #[error("tab already closed")]
     AlreadyClosed,
@@ -30,12 +31,14 @@ pub trait Tab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Kind of tab (terminal, browser, desktop).
 pub enum TabKind {
     Terminal,
     Browser,
     Desktop,
 }
 
+/// A terminal emulator tab.
 pub struct TerminalTab {
     title: String,
     active: bool,
@@ -44,10 +47,13 @@ pub struct TerminalTab {
 }
 
 impl TerminalTab {
+    /// Create a new instance with default values.
     pub fn new(title: String, cols: usize, rows: usize) -> Self {
         Self { title, active: false, closed: false, grid_size: (cols, rows) }
     }
+    /// Return the terminal grid size as `(cols, rows)`.
     pub fn grid_size(&self) -> (usize, usize) { self.grid_size }
+    /// Resize the terminal grid.
     pub fn resize_grid(&mut self, cols: usize, rows: usize) { self.grid_size = (cols, rows); }
 }
 
@@ -64,6 +70,7 @@ impl Tab for TerminalTab {
     fn kind(&self) -> TabKind { TabKind::Terminal }
 }
 
+/// A browser tab displaying a web page.
 pub struct BrowserTab {
     title: String,
     active: bool,
@@ -72,10 +79,13 @@ pub struct BrowserTab {
 }
 
 impl BrowserTab {
+    /// Create a new instance with default values.
     pub fn new(title: String, url: String) -> Self {
         Self { title, active: false, closed: false, url }
     }
+    /// Return the current URL.
     pub fn url(&self) -> &str { &self.url }
+    /// Navigate to a new URL.
     pub fn navigate(&mut self, url: String) { self.url = url; }
 }
 
@@ -92,6 +102,7 @@ impl Tab for BrowserTab {
     fn kind(&self) -> TabKind { TabKind::Browser }
 }
 
+/// A desktop automation tab.
 pub struct DesktopTab {
     title: String,
     active: bool,
@@ -100,11 +111,15 @@ pub struct DesktopTab {
 }
 
 impl DesktopTab {
+    /// Create a new instance with default values.
     pub fn new(title: String) -> Self {
         Self { title, active: false, closed: false, connected: false }
     }
+    /// Establish the connection.
     pub fn connect(&mut self) { self.connected = true; }
+    /// Close the connection.
     pub fn disconnect(&mut self) { self.connected = false; }
+    /// Check whether the connection is active.
     pub fn is_connected(&self) -> bool { self.connected }
 }
 
@@ -123,6 +138,7 @@ impl Tab for DesktopTab {
 
 // ─── TabManager ──────────────────────────────────────────
 
+/// Manages open tabs and tab switching.
 pub struct TabManager {
     tabs: Vec<Box<dyn Tab>>,
     active_index: Option<usize>,
@@ -130,14 +146,17 @@ pub struct TabManager {
 }
 
 impl TabManager {
+    /// Create a new instance with default values.
     pub fn new() -> Self {
         Self { tabs: Vec::new(), active_index: None, max_tabs: None }
     }
 
+    /// Set the maximum number of open tabs.
     pub fn with_max_tabs(max: usize) -> Self {
         Self { tabs: Vec::new(), active_index: None, max_tabs: Some(max) }
     }
 
+    /// Add a tab, returning its index.
     pub fn add(&mut self, tab: Box<dyn Tab>) -> Result<usize, TabError> {
         if let Some(max) = self.max_tabs {
             if self.tabs.len() >= max { return Err(TabError::MaxTabs); }
@@ -152,14 +171,18 @@ impl TabManager {
         Ok(idx)
     }
 
+    /// Return the number of open tabs.
     pub fn open_count(&self) -> usize {
         self.tabs.iter().filter(|t| !t.is_closed()).count()
     }
 
+    /// Total count.
     pub fn total_count(&self) -> usize { self.tabs.len() }
 
+    /// Active index.
     pub fn active_index(&self) -> Option<usize> { self.active_index }
 
+    /// Switch to.
     pub fn switch_to(&mut self, index: usize) -> Result<(), TabError> {
         if index >= self.tabs.len() {
             return Err(TabError::NotFound(format!("index {index}")));
@@ -173,6 +196,7 @@ impl TabManager {
         Ok(())
     }
 
+    /// Close at.
     pub fn close_at(&mut self, index: usize) -> Result<(), TabError> {
         if index >= self.tabs.len() {
             return Err(TabError::NotFound(format!("index {index}")));
@@ -185,6 +209,7 @@ impl TabManager {
         Ok(())
     }
 
+    /// Close active.
     pub fn close_active(&mut self) -> Result<(), TabError> {
         let idx = self.active_index.ok_or(TabError::NoActiveTab)?;
         self.close_at(idx)
@@ -200,22 +225,27 @@ impl TabManager {
         None
     }
 
+    /// Active.
     pub fn active(&self) -> Option<&dyn Tab> {
         self.active_index.map(|i| self.tabs[i].as_ref())
     }
 
+    /// Get.
     pub fn get(&self, index: usize) -> Option<&dyn Tab> {
         self.tabs.get(index).map(|t| t.as_ref())
     }
 
+    /// Open titles.
     pub fn open_titles(&self) -> Vec<String> {
         self.tabs.iter().filter(|t| !t.is_closed()).map(|t| t.title().to_string()).collect()
     }
 
+    /// Count by kind.
     pub fn count_by_kind(&self, kind: TabKind) -> usize {
         self.tabs.iter().filter(|t| !t.is_closed() && t.kind() == kind).count()
     }
 
+    /// Purge closed.
     pub fn purge_closed(&mut self) -> Option<usize> {
         let active_title = self.active_index.and_then(|i| {
             if !self.tabs[i].is_closed() { Some(self.tabs[i].title().to_string()) } else { None }

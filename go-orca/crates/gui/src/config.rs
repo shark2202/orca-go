@@ -9,11 +9,17 @@ use std::path::PathBuf;
 /// GUI configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuiConfig {
+    /// Default font size in points.
     pub font_size: u32,
+    /// Color scheme name, e.g. `"dark"` or `"light"`.
     pub color_scheme: String,
+    /// Default shell command for terminal tabs.
     pub default_shell: String,
+    /// Initial window width in pixels.
     pub window_width: u32,
+    /// Initial window height in pixels.
     pub window_height: u32,
+    /// Sidebar width in pixels.
     pub sidebar_width: u32,
 }
 

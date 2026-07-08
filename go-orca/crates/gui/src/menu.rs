@@ -8,14 +8,20 @@ use crate::event::{GuiEvent, MenuAction};
 /// A single menu item.
 #[derive(Debug, Clone)]
 pub struct MenuItem {
+    /// Display label text.
     pub label: String,
+    /// Action to perform when activated, if any.
     pub action: Option<MenuAction>,
+    /// Keyboard shortcut, e.g. `"Ctrl+S"`.
     pub shortcut: Option<String>,
+    /// Whether this item is interactive.
     pub enabled: bool,
+    /// Draw a separator line before this item.
     pub separator_before: bool,
 }
 
 impl MenuItem {
+    /// Create a new instance with default values.
     pub fn new(label: &str) -> Self {
         Self {
             label: label.to_string(),
@@ -26,21 +32,25 @@ impl MenuItem {
         }
     }
 
+    /// Set the action for this menu item.
     pub fn action(mut self, action: MenuAction) -> Self {
         self.action = Some(action);
         self
     }
 
+    /// Set the keyboard shortcut.
     pub fn shortcut(mut self, shortcut: &str) -> Self {
         self.shortcut = Some(shortcut.to_string());
         self
     }
 
+    /// Mark this item as disabled.
     pub fn disabled(mut self) -> Self {
         self.enabled = false;
         self
     }
 
+    /// Add a separator before this item.
     pub fn separator_before(mut self) -> Self {
         self.separator_before = true;
         self
@@ -50,11 +60,14 @@ impl MenuItem {
 /// A menu (e.g., "File", "Edit").
 #[derive(Debug, Clone)]
 pub struct Menu {
+    /// Display label text.
     pub label: String,
+    /// Child menu items.
     pub items: Vec<MenuItem>,
 }
 
 impl Menu {
+    /// Create a new instance with default values.
     pub fn new(label: &str) -> Self {
         Self {
             label: label.to_string(),
@@ -62,6 +75,7 @@ impl Menu {
         }
     }
 
+    /// Add a child item to this menu.
     pub fn item(mut self, item: MenuItem) -> Self {
         self.items.push(item);
         self
@@ -80,6 +94,7 @@ impl Menu {
 
 /// The complete menu bar model.
 pub struct MenuBar {
+    /// Top-level menus in the menu bar.
     pub menus: Vec<Menu>,
 }
 

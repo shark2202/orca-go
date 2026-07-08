@@ -181,7 +181,7 @@ pub async fn fill(page: &Page, backend_node_id: i64, value: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::{SnapshotNode, SnapshotOptions};
+    use crate::snapshot::{SnapshotNode};
 
     fn make_snapshot_node(element_ref: Option<usize>, backend_node_id: Option<i64>) -> SnapshotNode {
         SnapshotNode {

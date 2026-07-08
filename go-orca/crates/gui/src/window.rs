@@ -64,27 +64,39 @@ impl WindowState {
 pub struct WindowStyle(u32);
 
 impl WindowStyle {
+    /// Default.
     pub const DEFAULT: WindowStyle = WindowStyle(0);
+    /// Resizable.
     pub const RESIZABLE: WindowStyle = WindowStyle(1 << 0);
+    /// Maximize button.
     pub const MAXIMIZE_BUTTON: WindowStyle = WindowStyle(1 << 1);
+    /// Minimize button.
     pub const MINIMIZE_BUTTON: WindowStyle = WindowStyle(1 << 2);
+    /// Close button.
     pub const CLOSE_BUTTON: WindowStyle = WindowStyle(1 << 3);
+    /// Stay on top.
     pub const STAY_ON_TOP: WindowStyle = WindowStyle(1 << 4);
+    /// Tool window.
     pub const TOOL_WINDOW: WindowStyle = WindowStyle(1 << 5);
+    /// Frameless.
     pub const FRAMELESS: WindowStyle = WindowStyle(1 << 6);
 
+    /// Return the raw bit flags.
     pub fn bits(&self) -> u32 {
         self.0
     }
 
+    /// Check whether a specific flag is set.
     pub fn contains(&self, flag: WindowStyle) -> bool {
         self.0 & flag.0 != 0
     }
 
+    /// Return a new style with the given flag added.
     pub fn with(&self, flag: WindowStyle) -> Self {
         WindowStyle(self.0 | flag.0)
     }
 
+    /// Return a new style with the given flag removed.
     pub fn without(&self, flag: WindowStyle) -> Self {
         WindowStyle(self.0 & !flag.0)
     }
@@ -110,16 +122,24 @@ pub enum WindowKind {
 /// Configuration for creating a window.
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
+    /// Display title.
     pub title: String,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
+    /// X position in pixels.
     pub x: i32,
+    /// Y position in pixels.
     pub y: i32,
+    /// Window style flags.
     pub style: WindowStyle,
+    /// Item kind/type.
     pub kind: WindowKind,
 }
 
 impl WindowConfig {
+    /// Create a new instance with default values.
     pub fn new(title: impl Into<String>, kind: WindowKind) -> Self {
         WindowConfig {
             title: title.into(),
@@ -132,18 +152,21 @@ impl WindowConfig {
         }
     }
 
+    /// With size.
     pub fn with_size(mut self, width: u32, height: u32) -> Self {
         self.width = width;
         self.height = height;
         self
     }
 
+    /// With position.
     pub fn with_position(mut self, x: i32, y: i32) -> Self {
         self.x = x;
         self.y = y;
         self
     }
 
+    /// With style.
     pub fn with_style(mut self, style: WindowStyle) -> Self {
         self.style = style;
         self
@@ -193,30 +216,37 @@ impl Window {
         }
     }
 
+    /// Id.
     pub fn id(&self) -> WindowId {
         self.id
     }
 
+    /// Title.
     pub fn title(&self) -> &str {
         &self.config.title
     }
 
+    /// Kind.
     pub fn kind(&self) -> WindowKind {
         self.config.kind
     }
 
+    /// State.
     pub fn state(&self) -> WindowState {
         self.state
     }
 
+    /// Config.
     pub fn config(&self) -> &WindowConfig {
         &self.config
     }
 
+    /// Parent id.
     pub fn parent_id(&self) -> Option<WindowId> {
         self.parent_id
     }
 
+    /// Is alive.
     pub fn is_alive(&self) -> bool {
         self.state.is_alive()
     }

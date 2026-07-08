@@ -25,4 +25,5 @@ pub enum GuiError {
     InvalidOperation(String),
 }
 
+/// Convenience alias for `Result<T, GuiError>`.
 pub type GuiResult<T> = Result<T, GuiError>;

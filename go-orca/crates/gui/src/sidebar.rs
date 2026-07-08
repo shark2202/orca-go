@@ -6,10 +6,15 @@
 /// A node in the project tree.
 #[derive(Debug, Clone)]
 pub struct TreeNode {
+    /// Unique identifier.
     pub id: TreeNodeId,
+    /// Display label text.
     pub label: String,
+    /// Item kind/type.
     pub kind: TreeNodeKind,
+    /// Child tree nodes.
     pub children: Vec<TreeNode>,
+    /// Whether this node is expanded in the tree view.
     pub expanded: bool,
 }
 
@@ -31,6 +36,7 @@ pub enum TreeNodeKind {
 }
 
 impl TreeNode {
+    /// Create a new instance with default values.
     pub fn new(id: TreeNodeId, label: &str, kind: TreeNodeKind) -> Self {
         Self {
             id,
@@ -41,11 +47,13 @@ impl TreeNode {
         }
     }
 
+    /// Set child nodes.
     pub fn with_children(mut self, children: Vec<TreeNode>) -> Self {
         self.children = children;
         self
     }
 
+    /// Mark this node as expanded.
     pub fn expanded(mut self) -> Self {
         self.expanded = true;
         self
@@ -156,6 +164,7 @@ pub struct Sidebar {
 }
 
 impl Sidebar {
+    /// Create a new instance with default values.
     pub fn new() -> Self {
         Self {
             root: TreeNode::new(TreeNodeId(0), "Projects", TreeNodeKind::Root).expanded(),

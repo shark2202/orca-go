@@ -14,13 +14,18 @@ pub enum TabType {
 /// Lightweight tab descriptor used by TabBar.
 #[derive(Debug, Clone)]
 pub struct TabInfo {
+    /// Display title.
     pub title: String,
+    /// Tab type identifier.
     pub tab_type: TabType,
+    /// Whether this tab is currently active.
     pub active: bool,
+    /// Whether this tab has been closed.
     pub closed: bool,
 }
 
 impl TabInfo {
+    /// Create a new instance with default values.
     pub fn new(title: String, tab_type: TabType) -> Self {
         Self { title, tab_type, active: false, closed: false }
     }
@@ -33,6 +38,7 @@ pub struct TabBar {
 }
 
 impl TabBar {
+    /// Create a new instance with default values.
     pub fn new() -> Self {
         Self {
             tabs: Vec::new(),
@@ -45,6 +51,7 @@ impl TabBar {
         self.tabs.len()
     }
 
+    /// Return `true` if there are no tabs.
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
     }
@@ -409,7 +416,7 @@ mod tests {
         tb.add("B1".to_string(), TabType::Browser);
         tb.select(1); // active at Browser
         // next Terminal after index 1 wraps to index 0
-        assert_eq!(tb.next_of_type(TabType::Terminal), Some(2));
+        assert_eq!(tb.next_of_type(TabType::Terminal), Some(0));
     }
 
     #[test]
