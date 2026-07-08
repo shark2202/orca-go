@@ -80,6 +80,7 @@ pub enum ProjectCmd {
     },
 }
 
+#[allow(dead_code)]
 #[derive(Subcommand, Debug)]
 /// Terminal subcommands (placeholder for future implementation).
 pub enum TerminalCmd {
@@ -88,6 +89,7 @@ pub enum TerminalCmd {
     Other(Vec<String>),
 }
 
+#[allow(dead_code)]
 #[derive(Subcommand, Debug)]
 /// Browser subcommands (placeholder for future implementation).
 pub enum BrowserCmd {
@@ -95,6 +97,7 @@ pub enum BrowserCmd {
     Other(Vec<String>),
 }
 
+#[allow(dead_code)]
 #[derive(Subcommand, Debug)]
 /// Desktop subcommands (placeholder for future implementation).
 pub enum DesktopCmd {
@@ -102,6 +105,7 @@ pub enum DesktopCmd {
     Other(Vec<String>),
 }
 
+#[allow(dead_code)]
 #[derive(Subcommand, Debug)]
 /// Computer-use subcommands (placeholder for future implementation).
 pub enum ComputerCmd {

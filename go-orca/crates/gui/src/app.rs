@@ -447,4 +447,171 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.title, "go-orca");
     }
+
+    // ─── Error-path tests ───
+
+    #[test]
+    fn err_app_double_init_fails() {
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        app.init().unwrap();
+        // Second init should fail (AlreadyRunning)
+        let result = app.init();
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GuiError::AlreadyRunning => {},
+            other => panic!("Expected AlreadyRunning, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn err_app_double_shutdown_fails() {
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        app.init().unwrap();
+        app.shutdown().unwrap();
+        // Second shutdown should fail (AlreadyShutdown)
+        let result = app.shutdown();
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GuiError::AlreadyShutdown => {},
+            other => panic!("Expected AlreadyShutdown, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn err_register_window_before_init() {
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        // Not initialized -> can't create windows
+        let result = app.register_window();
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GuiError::NotInitialized => {},
+            other => panic!("Expected NotInitialized, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn err_register_window_after_shutdown() {
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        app.init().unwrap();
+        app.shutdown().unwrap();
+        // Shutdown -> can't create windows
+        let result = app.register_window();
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GuiError::NotInitialized => {},
+            other => panic!("Expected NotInitialized, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn err_appconfig_validate_zero_width() {
+        let cfg = AppConfig::default().with_size(0, 600);
+        let result = cfg.validate();
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GuiError::InvalidTransition(msg) => assert!(msg.contains("0")),
+            other => panic!("Expected InvalidTransition, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn err_appconfig_validate_zero_height() {
+        let cfg = AppConfig::default().with_size(800, 0);
+        let result = cfg.validate();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_appconfig_validate_negative_dimensions() {
+        let cfg = AppConfig::default().with_size(-100, -50);
+        let result = cfg.validate();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_orcaapp_new_invalid_config() {
+        let cfg = AppConfig::default().with_size(0, 0);
+        let result = OrcaApp::new(cfg);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_state_uninitialized_to_uninitialized() {
+        // Same-state transition Uninitialized -> Uninitialized
+        let result = AppState::Uninitialized.transition_to(AppState::Uninitialized);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_shutdown_to_uninitialized_fails() {
+        let result = AppState::Shutdown.transition_to(AppState::Uninitialized);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_unregister_window_when_zero() {
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        app.init().unwrap();
+        assert_eq!(app.window_count(), 0);
+        // Unregister when count=0: fetch_sub returns previous value (0),
+        // but counter underflows internally (no panic). Verify no crash.
+        let prev = app.unregister_window();
+        assert_eq!(prev, 0); // fetch_sub returns the OLD value before subtraction
+    }
+
+    #[test]
+    fn err_app_init_after_shutdown_fails() {
+        // Shutdown→Running is an invalid state transition
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        app.init().unwrap();
+        app.shutdown().unwrap();
+        // Attempting to re-init after shutdown should fail
+        let result = app.init();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn err_appconfig_validate_very_large_dimensions() {
+        // Extremely large but positive dimensions
+        let cfg = AppConfig::default().with_size(i32::MAX, i32::MAX);
+        // validate should pass for positive dimensions (no bounds check beyond sign)
+        let result = cfg.validate();
+        // Either succeeds (no upper bound) or fails with overflow message
+        // Just verify it doesn't panic
+        let _ = result;
+    }
+
+    #[test]
+    fn err_appconfig_empty_title() {
+        // Empty title should still produce a valid config
+        let cfg = AppConfig::new("");
+        assert!(cfg.title.is_empty());
+        // validate should still work (title is not validated)
+        let result = cfg.validate();
+        let _ = result; // no panic expected
+    }
+
+    #[test]
+    fn err_unregister_window_multiple_underflow() {
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        app.init().unwrap();
+        // Register one window
+        app.register_window().unwrap();
+        assert_eq!(app.window_count(), 1);
+        // Unregister twice: second is an underflow but shouldn't crash
+        let prev1 = app.unregister_window();
+        assert_eq!(prev1, 1);
+        let prev2 = app.unregister_window();
+        // Second unregister on zero count: underflow, but no panic
+        assert_eq!(prev2, 0);
+    }
+
+    #[test]
+    fn err_app_shutdown_from_uninitialized_succeeds() {
+        // Uninitialized→Shutdown is valid (early exit scenario)
+        let app = OrcaApp::new(AppConfig::default()).unwrap();
+        // Shutdown without init is valid
+        let result = app.shutdown();
+        assert!(result.is_ok());
+    }
 }

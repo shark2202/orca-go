@@ -59,6 +59,7 @@ impl RpcError {
     }
 
     /// Convenience: create an `InternalError` with a descriptive message.
+    #[allow(dead_code)]
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::new(RpcErrorCode::InternalError, msg)
     }
@@ -104,6 +105,7 @@ impl RpcResponse {
 }
 
 /// Client side: connect to daemon socket, send one request, read one response.
+#[allow(dead_code)]
 pub struct RpcClient;
 
 impl RpcClient {
@@ -124,6 +126,7 @@ impl RpcClient {
         Self::send_on_stream(stream, request).await
     }
 
+    #[allow(dead_code)]
     async fn send_on_stream<S>(stream: S, request: &RpcRequest) -> Result<RpcResponse, RpcClientError>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -163,6 +166,7 @@ impl RpcClient {
 /// Errors that can occur when using the RPC client.
 pub enum RpcClientError {
     #[error("connection timeout")]
+    #[allow(dead_code)]
     Timeout,
     #[error("connection failed: {0} (is the daemon running? try `go-orca serve`)")]
     Connect(io::Error),

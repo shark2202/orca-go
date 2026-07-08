@@ -125,4 +125,91 @@ mod tests {
         assert!(renderer.buffer().contains("5"));
         assert!(renderer.buffer().contains("10"));
     }
+
+    #[test]
+    fn test_err_renderer_default_trait() {
+        // TextRenderer should implement Default
+        let renderer = TextRenderer::default();
+        assert_eq!(renderer.cell_size(), (8, 16));
+        assert_eq!(renderer.font_size(), 12.0);
+    }
+
+    #[test]
+    fn test_err_renderer_clear_buffer() {
+        // clear_buffer should empty the buffer
+        let mut renderer = TextRenderer::new();
+        let grid = Grid::new(1, 1);
+        renderer.render(&grid);
+        assert!(!renderer.buffer().is_empty());
+        renderer.clear_buffer();
+        assert!(renderer.buffer().is_empty());
+    }
+
+    #[test]
+    fn test_err_renderer_render_cell() {
+        // render_cell should append cell char to buffer
+        let mut renderer = TextRenderer::new();
+        let cell = Cell::new('Z');
+        renderer.render_cell(0, 0, &cell);
+        assert!(renderer.buffer().contains('Z'));
+    }
+
+    #[test]
+    fn test_err_renderer_multiple_render_replaces() {
+        // Multiple render calls should replace buffer (not append)
+        let mut renderer = TextRenderer::new();
+        let mut grid1 = Grid::new(1, 3);
+        grid1.write_char('A');
+        renderer.render(&grid1);
+        assert!(renderer.buffer().contains("A"));
+        let grid2 = Grid::new(1, 3);
+        renderer.render(&grid2);
+        // After rendering empty grid, 'A' should be gone
+        assert!(!renderer.buffer().contains("A"));
+    }
+
+    #[test]
+    fn test_err_renderer_font_size_zero() {
+        // Font size 0.0 should not panic
+        let mut renderer = TextRenderer::new();
+        renderer.set_font_size(0.0);
+        assert_eq!(renderer.font_size(), 0.0);
+    }
+
+    #[test]
+    fn test_err_renderer_font_size_negative() {
+        // Negative font size should not panic
+        let mut renderer = TextRenderer::new();
+        renderer.set_font_size(-5.0);
+        assert_eq!(renderer.font_size(), -5.0);
+    }
+
+    #[test]
+    fn test_err_renderer_render_empty_grid() {
+        // Rendering empty grid should produce only spaces and newlines
+        let mut renderer = TextRenderer::new();
+        let grid = Grid::new(2, 3);
+        renderer.render(&grid);
+        let buf = renderer.buffer();
+        // Should contain newlines for 2 rows
+        assert!(buf.contains('\n'));
+    }
+
+    #[test]
+    fn test_err_renderer_render_cursor_at_origin() {
+        // Cursor at origin
+        let mut renderer = TextRenderer::new();
+        renderer.render_cursor(CursorPosition { row: 0, col: 0 });
+        assert!(renderer.buffer().contains("0"));
+    }
+
+    #[test]
+    fn test_err_renderer_render_then_cursor() {
+        // Render grid then cursor - cursor appends to buffer
+        let mut renderer = TextRenderer::new();
+        let grid = Grid::new(1, 3);
+        renderer.render(&grid);
+        renderer.render_cursor(CursorPosition { row: 1, col: 2 });
+        assert!(renderer.buffer().contains("CURSOR"));
+    }
 }

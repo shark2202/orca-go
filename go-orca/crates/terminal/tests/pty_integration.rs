@@ -1,7 +1,6 @@
 //! Integration tests for PTY session management
 
 use terminal::{PtySession, PtySize};
-use std::io::Read;
 use std::time::Duration;
 
 #[test]

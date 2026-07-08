@@ -101,4 +101,105 @@ mod tests {
         let path = GuiConfig::config_path(home);
         assert_eq!(path.to_str().unwrap(), "/tmp/orca/gui_config.json");
     }
+
+    // ─── Error-path tests ───
+
+    #[test]
+    fn err_load_invalid_json_returns_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui_config.json");
+        std::fs::write(&path, "{ invalid json !!! }").unwrap();
+        let cfg = GuiConfig::load(dir.path());
+        // Corrupt JSON -> falls back to default
+        assert_eq!(cfg.font_size, 14);
+        assert_eq!(cfg.color_scheme, "dark");
+    }
+
+    #[test]
+    fn err_load_partial_json_fills_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui_config.json");
+        // Only font_size provided, other fields missing
+        std::fs::write(&path, "{\"font_size\": 20}").unwrap();
+        let cfg = GuiConfig::load(dir.path());
+        // font_size from JSON, others from Default
+        assert_eq!(cfg.font_size, 20);
+        assert_eq!(cfg.color_scheme, "dark");
+        assert_eq!(cfg.default_shell, "/bin/bash");
+    }
+
+    #[test]
+    fn err_config_extreme_font_size_zero() {
+        let mut cfg = GuiConfig::default();
+        cfg.font_size = 0;
+        // font_size=0 doesn't prevent creation; config is just data
+        assert_eq!(cfg.font_size, 0);
+    }
+
+    #[test]
+    fn err_config_save_overwrites_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GuiConfig::default();
+        cfg.font_size = 16;
+        cfg.save(dir.path()).unwrap();
+        // Save again with different value
+        cfg.font_size = 20;
+        cfg.save(dir.path()).unwrap();
+        let loaded = GuiConfig::load(dir.path());
+        assert_eq!(loaded.font_size, 20);
+    }
+
+    #[test]
+    fn err_load_empty_file_returns_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui_config.json");
+        // Write an empty file (0 bytes)
+        std::fs::write(&path, "").unwrap();
+        let cfg = GuiConfig::load(dir.path());
+        // Empty file is not valid JSON -> falls back to default
+        assert_eq!(cfg.font_size, 14);
+        assert_eq!(cfg.color_scheme, "dark");
+    }
+
+    #[test]
+    fn err_load_nonexistent_directory_returns_default() {
+        // Path that doesn't exist at all (no directory, no file)
+        let cfg = GuiConfig::load(std::path::Path::new("/tmp/orca_nonexistent_12345"));
+        assert_eq!(cfg.font_size, 14);
+        assert_eq!(cfg.color_scheme, "dark");
+    }
+
+    #[test]
+    fn err_config_very_large_font_size() {
+        let mut cfg = GuiConfig::default();
+        cfg.font_size = u32::MAX;
+        // Config is just data; no validation on font_size
+        assert_eq!(cfg.font_size, u32::MAX);
+    }
+
+    #[test]
+    fn err_config_zero_window_dimensions() {
+        let mut cfg = GuiConfig::default();
+        cfg.window_width = 0;
+        cfg.window_height = 0;
+        // Config is just data; zero dimensions are stored as-is
+        assert_eq!(cfg.window_width, 0);
+        assert_eq!(cfg.window_height, 0);
+    }
+
+    #[test]
+    fn err_config_empty_color_scheme() {
+        let mut cfg = GuiConfig::default();
+        cfg.color_scheme = String::new();
+        // Empty string is a valid value for the config field
+        assert!(cfg.color_scheme.is_empty());
+    }
+
+    #[test]
+    fn err_config_empty_default_shell() {
+        let mut cfg = GuiConfig::default();
+        cfg.default_shell = String::new();
+        // Empty string is a valid value for the config field
+        assert!(cfg.default_shell.is_empty());
+    }
 }

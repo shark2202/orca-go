@@ -262,4 +262,317 @@ mod tests {
         let encoded = MouseInput::encode_sgr(event);
         assert_eq!(encoded, "\x1b[<2;10000;10000M");
     }
+
+    // ── Error-path tests (Task #82) ──
+
+    #[test]
+    fn test_err_mouse_other_button_max_u8() {
+        // MouseButton::Other(255) should encode without overflow
+        let event = MouseEvent {
+            button: MouseButton::Other(255),
+            action: MouseAction::Press,
+            col: 0,
+            row: 0,
+        };
+        let encoded = MouseInput::encode_sgr(event);
+        assert_eq!(encoded, "\x1b[<255;1;1M");
+    }
+
+    #[test]
+    fn test_err_mouse_scroll_left_right_encoding() {
+        // ScrollLeft and ScrollRight should encode correctly
+        let left = MouseEvent {
+            button: MouseButton::ScrollLeft,
+            action: MouseAction::Press,
+            col: 10,
+            row: 5,
+        };
+        let right = MouseEvent {
+            button: MouseButton::ScrollRight,
+            action: MouseAction::Press,
+            col: 10,
+            row: 5,
+        };
+        // Should not panic and produce valid SGR sequences
+        let enc_left = MouseInput::encode_sgr(left);
+        let enc_right = MouseInput::encode_sgr(right);
+        assert!(enc_left.starts_with("\x1b[<"));
+        assert!(enc_right.starts_with("\x1b[<"));
+        assert_ne!(enc_left, enc_right);
+    }
+
+    #[test]
+    fn test_err_mouse_double_enable_disable_cycle() {
+        // Double enable/disable should be idempotent
+        let mut mouse = MouseInput::new();
+        mouse.enable();
+        mouse.enable(); // double enable
+        assert!(mouse.is_enabled());
+        mouse.disable();
+        mouse.disable(); // double disable
+        assert!(!mouse.is_enabled());
+    }
+
+    #[test]
+    fn test_err_mouse_set_mode_while_enabled() {
+        // Changing mode while enabled should update mode
+        let mut mouse = MouseInput::new();
+        mouse.enable();
+        assert!(mouse.is_enabled());
+        mouse.set_mode(MouseMode::X10);
+        // Should still be enabled but with new mode
+        assert!(mouse.is_enabled());
+        assert_eq!(mouse.enable_sequence(), "\x1b[?9h");
+    }
+
+    #[test]
+    fn test_err_mouse_middle_button_all_actions() {
+        // Middle button with all action types
+        for action in [MouseAction::Press, MouseAction::Release, MouseAction::Move] {
+            let event = MouseEvent {
+                button: MouseButton::Middle,
+                action,
+                col: 50,
+                row: 25,
+            };
+            let encoded = MouseInput::encode_sgr(event);
+            assert!(encoded.starts_with("\x1b[<1;"));
+        }
+    }
+
+    #[test]
+    fn test_err_mouse_mode_enable_sequences_all() {
+        // All modes should produce valid enable/disable sequences
+        let mut mouse = MouseInput::new();
+        for mode in [MouseMode::SGR, MouseMode::X10, MouseMode::Normal, MouseMode::ButtonEvent, MouseMode::AnyEvent] {
+            mouse.set_mode(mode);
+            let en = mouse.enable_sequence();
+            let dis = mouse.disable_sequence();
+            assert!(en.starts_with("\x1b[?"));
+            assert!(en.ends_with("h"));
+            assert!(dis.starts_with("\x1b[?"));
+            assert!(dis.ends_with("l"));
+        }
+    }
+
+    // ── Additional error-path tests (Task #82, round 2) ──
+
+    #[test]
+    fn test_err_mouse_other_button_encoding() {
+        // MouseButton::Other(n) should use n as button code
+        let event = MouseEvent {
+            button: MouseButton::Other(32),
+            action: MouseAction::Press,
+            col: 10,
+            row: 5,
+        };
+        let encoded = MouseInput::encode_sgr(event);
+        assert_eq!(encoded, "\x1b[<32;11;6M");
+    }
+
+    #[test]
+    fn test_err_mouse_other_button_zero() {
+        // MouseButton::Other(0) should produce button code 0 (same as Left)
+        let event = MouseEvent {
+            button: MouseButton::Other(0),
+            action: MouseAction::Press,
+            col: 0,
+            row: 0,
+        };
+        let encoded = MouseInput::encode_sgr(event);
+        assert_eq!(encoded, "\x1b[<0;1;1M");
+    }
+
+    #[test]
+    fn test_err_mouse_move_action_encoding() {
+        // MouseAction::Move should use 'M' (same as Press per SGR spec)
+        let event = MouseEvent {
+            button: MouseButton::Left,
+            action: MouseAction::Move,
+            col: 20,
+            row: 15,
+        };
+        let encoded = MouseInput::encode_sgr(event);
+        assert!(encoded.ends_with('M'), "Move should end with M");
+        assert_eq!(encoded, "\x1b[<0;21;16M");
+    }
+
+    #[test]
+    fn test_err_mouse_scroll_down_encoding() {
+        // ScrollDown should use button code 65
+        let event = MouseEvent {
+            button: MouseButton::ScrollDown,
+            action: MouseAction::Press,
+            col: 0,
+            row: 0,
+        };
+        let encoded = MouseInput::encode_sgr(event);
+        assert_eq!(encoded, "\x1b[<65;1;1M");
+    }
+
+    #[test]
+    fn test_err_mouse_scroll_left_encoding() {
+        // ScrollLeft should use button code 66
+        let event = MouseEvent {
+            button: MouseButton::ScrollLeft,
+            action: MouseAction::Press,
+            col: 0,
+            row: 0,
+        };
+        let encoded = MouseInput::encode_sgr(event);
+        assert_eq!(encoded, "\x1b[<66;1;1M");
+    }
+
+    #[test]
+    fn test_err_mouse_scroll_right_encoding() {
+        // ScrollRight should use button code 67
+        let event = MouseEvent {
+            button: MouseButton::ScrollRight,
+            action: MouseAction::Press,
+            col: 0,
+            row: 0,
+        };
+        let encoded = MouseInput::encode_sgr(event);
+        assert_eq!(encoded, "\x1b[<67;1;1M");
+    }
+
+    #[test]
+    fn test_err_mouse_default_trait() {
+        // Default trait should produce same as new()
+        let mouse = MouseInput::default();
+        assert!(!mouse.is_enabled());
+        assert_eq!(mouse.enable_sequence(), "\x1b[?1006h");
+    }
+
+    #[test]
+    fn test_err_mouse_large_coordinates() {
+        // Large coordinates should not overflow (usize is large enough)
+        let event = MouseEvent {
+            button: MouseButton::Left,
+            action: MouseAction::Press,
+            col: usize::MAX / 2,
+            row: usize::MAX / 2,
+        };
+        let encoded = MouseInput::encode_sgr(event);
+        assert!(encoded.starts_with("\x1b[<0;"));
+        // Should not panic - coordinates are just formatted as decimal
+    }
+
+    #[test]
+    fn test_err_mouse_zero_coordinates() {
+        // (0,0) should become (1,1) in SGR 1-based format
+        let event = MouseEvent {
+            button: MouseButton::Right,
+            action: MouseAction::Release,
+            col: 0,
+            row: 0,
+        };
+        let encoded = MouseInput::encode_sgr(event);
+        assert_eq!(encoded, "\x1b[<2;1;1m");
+    }
+
+    #[test]
+    fn test_err_mouse_mode_switch_preserves_enabled() {
+        // Switching mode should not change enabled state
+        let mut mouse = MouseInput::new();
+        mouse.enable();
+        assert!(mouse.is_enabled());
+        mouse.set_mode(MouseMode::X10);
+        assert!(mouse.is_enabled()); // still enabled
+        mouse.set_mode(MouseMode::AnyEvent);
+        assert!(mouse.is_enabled()); // still enabled
+    }
+
+    #[test]
+    fn test_err_mouse_disable_while_disabled() {
+        // Disabling when already disabled should be no-op
+        let mut mouse = MouseInput::new();
+        mouse.disable();
+        assert!(!mouse.is_enabled());
+    }
+
+    #[test]
+    fn test_err_mouse_enable_disable_rapid_cycle() {
+        // Rapid enable/disable cycles
+        let mut mouse = MouseInput::new();
+        for _ in 0..100 {
+            mouse.enable();
+            assert!(mouse.is_enabled());
+            mouse.disable();
+            assert!(!mouse.is_enabled());
+        }
+    }
+
+    #[test]
+    fn test_err_mouse_all_button_codes_unique() {
+        // Each standard button should produce a unique button code
+        let buttons = [
+            MouseButton::Left, MouseButton::Middle, MouseButton::Right,
+            MouseButton::ScrollUp, MouseButton::ScrollDown,
+            MouseButton::ScrollLeft, MouseButton::ScrollRight,
+        ];
+        let codes: Vec<String> = buttons.iter().map(|&b| {
+            let event = MouseEvent { button: b, action: MouseAction::Press, col: 0, row: 0 };
+            let enc = MouseInput::encode_sgr(event);
+            // Extract button code: between "<" and first ";"
+            let start = enc.find('<').unwrap() + 1;
+            let end = enc.find(';').unwrap();
+            enc[start..end].to_string()
+        }).collect();
+        // All codes should be unique
+        for i in 0..codes.len() {
+            for j in (i+1)..codes.len() {
+                assert_ne!(codes[i], codes[j], "Button codes {} and {} should differ", codes[i], codes[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_err_mouse_x10_mode_sequences() {
+        // X10 mode specific sequences
+        let mut mouse = MouseInput::new();
+        mouse.set_mode(MouseMode::X10);
+        assert_eq!(mouse.enable_sequence(), "\x1b[?9h");
+        assert_eq!(mouse.disable_sequence(), "\x1b[?9l");
+    }
+
+    #[test]
+    fn test_err_mouse_normal_mode_sequences() {
+        let mut mouse = MouseInput::new();
+        mouse.set_mode(MouseMode::Normal);
+        assert_eq!(mouse.enable_sequence(), "\x1b[?1000h");
+        assert_eq!(mouse.disable_sequence(), "\x1b[?1000l");
+    }
+
+    #[test]
+    fn test_err_mouse_button_event_mode_sequences() {
+        let mut mouse = MouseInput::new();
+        mouse.set_mode(MouseMode::ButtonEvent);
+        assert_eq!(mouse.enable_sequence(), "\x1b[?1002h");
+        assert_eq!(mouse.disable_sequence(), "\x1b[?1002l");
+    }
+
+    #[test]
+    fn test_err_mouse_any_event_mode_sequences() {
+        let mut mouse = MouseInput::new();
+        mouse.set_mode(MouseMode::AnyEvent);
+        assert_eq!(mouse.enable_sequence(), "\x1b[?1003h");
+        assert_eq!(mouse.disable_sequence(), "\x1b[?1003l");
+    }
+
+    #[test]
+    fn test_err_mouse_right_button_all_actions() {
+        // Right button with all action types
+        let press = MouseEvent { button: MouseButton::Right, action: MouseAction::Press, col: 5, row: 5 };
+        let release = MouseEvent { button: MouseButton::Right, action: MouseAction::Release, col: 5, row: 5 };
+        let r#move = MouseEvent { button: MouseButton::Right, action: MouseAction::Move, col: 5, row: 5 };
+
+        let enc_press = MouseInput::encode_sgr(press);
+        let enc_release = MouseInput::encode_sgr(release);
+        let enc_move = MouseInput::encode_sgr(r#move);
+
+        assert!(enc_press.ends_with('M'));
+        assert!(enc_release.ends_with('m'));
+        assert!(enc_move.ends_with('M')); // Move uses M
+    }
 }

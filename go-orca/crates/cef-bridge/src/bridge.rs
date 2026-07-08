@@ -67,7 +67,7 @@ impl JsBridge {
     }
 
     /// Send a message from Rust to JS (would call CEF ExecuteJavaScript).
-    pub fn send_to_js(&self, msg: RustMessage) -> Result<(), JsBridgeError> {
+    pub fn send_to_js(&self, _msg: RustMessage) -> Result<(), JsBridgeError> {
         if !self.connected {
             return Err(JsBridgeError::NotConnected);
         }

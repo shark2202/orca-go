@@ -1,11 +1,13 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use serde_json::Value;
 use tokio::sync::RwLock;
 
-use crate::rpc::{RpcError, RpcErrorCode, RpcRequest, RpcResponse};
+#[allow(unused_imports)]
+use crate::rpc::{RpcError, RpcRequest, RpcResponse};
 
 /// A handler processes a single RPC method group.
 #[async_trait::async_trait]
@@ -85,15 +87,37 @@ pub struct DaemonState {
     pub started_at: chrono::DateTime<chrono::Utc>,
     pub active_connections: std::sync::atomic::AtomicU64,
     pub projects: RwLock<project::ProjectManager>,
+    /// Active browser instances keyed by project name.
+    pub browser_sessions: RwLock<HashMap<String, Arc<browser::BrowserProcess>>>,
+    /// Active terminal sessions keyed by session ID.
+    pub terminal_sessions: std::sync::Mutex<HashMap<String, std::sync::Mutex<terminal::TerminalSession>>>,
+    /// Root directory for project data.
+    pub orca_home: PathBuf,
 }
 
 impl DaemonState {
     /// Create daemon state with the given project manager.
+    #[allow(dead_code)]
     pub fn new(projects: project::ProjectManager) -> Self {
         Self {
             projects: RwLock::new(projects),
             started_at: chrono::Utc::now(),
             active_connections: AtomicU64::new(0),
+            browser_sessions: RwLock::new(HashMap::new()),
+            terminal_sessions: std::sync::Mutex::new(HashMap::new()),
+            orca_home: PathBuf::new(),
+        }
+    }
+
+    /// Create daemon state with orca home path.
+    pub fn with_home(projects: project::ProjectManager, orca_home: PathBuf) -> Self {
+        Self {
+            projects: RwLock::new(projects),
+            started_at: chrono::Utc::now(),
+            active_connections: AtomicU64::new(0),
+            browser_sessions: RwLock::new(HashMap::new()),
+            terminal_sessions: std::sync::Mutex::new(HashMap::new()),
+            orca_home,
         }
     }
 
@@ -107,6 +131,7 @@ impl DaemonState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::RpcErrorCode;
     use serde_json::Value;
 
     /// A simple mock handler for testing routing.

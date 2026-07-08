@@ -387,4 +387,350 @@ mod tests {
         // Cell at (1,4) should have 'Z' (row 1 is not the bottom row, no scroll)
         assert_eq!(grid.get(1, 4).unwrap().ch, 'Z');
     }
+
+    // ── Error-path tests (Task #82) ──
+
+    #[test]
+    fn test_err_grid_new_zero_dims() {
+        // Grid with zero dimensions should not panic
+        let grid = Grid::new(0, 0);
+        assert_eq!(grid.size(), (0, 0));
+        assert!(grid.get(0, 0).is_none());
+    }
+
+    #[test]
+    fn test_err_grid_scroll_up_exceeds_rows() {
+        // Scrolling up by more than row count should not panic
+        let mut grid = Grid::new(3, 5);
+        grid.write_char('A');
+        grid.scroll_up(10); // scroll more than rows
+        // Grid should still be valid
+        assert_eq!(grid.size(), (3, 5));
+    }
+
+    #[test]
+    fn test_err_grid_set_scroll_region_inverted() {
+        // Setting scroll region with bottom < top should still work (clamped)
+        let mut grid = Grid::new(24, 80);
+        grid.set_scroll_region(20, 5); // inverted
+        let (top, bottom) = grid.scroll_region();
+        // Both should be clamped to valid range
+        assert!(top < 24);
+        assert!(bottom < 24);
+    }
+
+    #[test]
+    fn test_err_grid_set_scroll_region_out_of_bounds() {
+        // Scroll region values beyond grid size should be clamped
+        let mut grid = Grid::new(10, 20);
+        grid.set_scroll_region(100, 200);
+        let (top, bottom) = grid.scroll_region();
+        assert!(top < 10);
+        assert!(bottom < 10);
+    }
+
+    #[test]
+    fn test_err_grid_write_char_on_1x1() {
+        // Writing on a 1x1 grid: write wraps immediately and scrolls
+        let mut grid = Grid::new(1, 1);
+        grid.write_char('X');
+        // After write, cursor wraps (col=0) and scroll may occur
+        assert_eq!(grid.size(), (1, 1));
+        // Cell content may have scrolled away, but no panic
+    }
+
+    #[test]
+    fn test_err_grid_resize_from_zero() {
+        // Resize from 0x0 to normal should work
+        let mut grid = Grid::new(0, 0);
+        grid.resize(10, 20);
+        assert_eq!(grid.size(), (10, 20));
+        // Should be able to write after resize
+        grid.write_char('A');
+        assert_eq!(grid.get(0, 0).unwrap().ch, 'A');
+    }
+
+    #[test]
+    fn test_err_grid_get_out_of_bounds() {
+        // get() with out-of-bounds coordinates should return None
+        let grid = Grid::new(5, 10);
+        assert!(grid.get(5, 0).is_none());  // row out of bounds
+        assert!(grid.get(0, 10).is_none()); // col out of bounds
+        assert!(grid.get(100, 100).is_none()); // both out of bounds
+    }
+
+    #[test]
+    fn test_err_grid_multiple_consecutive_scrolls() {
+        // Many consecutive scrolls should not corrupt grid
+        let mut grid = Grid::new(5, 10);
+        grid.write_char('A');
+        for _ in 0..20 {
+            grid.scroll_up(1);
+        }
+        assert_eq!(grid.size(), (5, 10));
+        // All cells should be default after excessive scrolling
+        assert_eq!(grid.get(0, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn test_err_grid_clear_then_write() {
+        // Clear grid then write should work correctly
+        let mut grid = Grid::new(5, 10);
+        grid.write_char('A');
+        grid.write_char('B');
+        grid.clear();
+        assert_eq!(grid.get(0, 0).unwrap().ch, ' ');
+        assert_eq!(grid.cursor(), CursorPosition::default());
+        // Write after clear
+        grid.write_char('X');
+        assert_eq!(grid.get(0, 0).unwrap().ch, 'X');
+    }
+
+    #[test]
+    fn test_err_grid_set_cursor_out_of_bounds() {
+        // set_cursor should clamp to grid bounds
+        let mut grid = Grid::new(5, 10);
+        grid.set_cursor(CursorPosition { row: 100, col: 200 });
+        assert_eq!(grid.cursor().row, 4); // clamped to rows-1
+        assert_eq!(grid.cursor().col, 9); // clamped to cols-1
+    }
+
+    #[test]
+    fn test_err_grid_set_cursor_exact_bounds() {
+        // set_cursor at exact max should be valid
+        let mut grid = Grid::new(5, 10);
+        grid.set_cursor(CursorPosition { row: 4, col: 9 });
+        assert_eq!(grid.cursor().row, 4);
+        assert_eq!(grid.cursor().col, 9);
+    }
+
+    #[test]
+    fn test_err_grid_get_mut_out_of_bounds() {
+        // get_mut on out-of-bounds should return None
+        let mut grid = Grid::new(5, 10);
+        assert!(grid.get_mut(5, 0).is_none());
+        assert!(grid.get_mut(0, 10).is_none());
+        assert!(grid.get_mut(100, 100).is_none());
+    }
+
+    #[test]
+    fn test_err_grid_get_mut_valid() {
+        // get_mut on valid position should work
+        let mut grid = Grid::new(5, 10);
+        grid.get_mut(0, 0).unwrap().ch = 'Z';
+        assert_eq!(grid.get(0, 0).unwrap().ch, 'Z');
+    }
+
+    #[test]
+    fn test_err_grid_scroll_up_more_than_rows() {
+        // scroll_up with n > rows should not panic
+        let mut grid = Grid::new(3, 5);
+        grid.write_char('A');
+        grid.scroll_up(10); // more than rows
+        assert_eq!(grid.size(), (3, 5));
+        // All cells should be default after scrolling all content away
+        assert_eq!(grid.get(0, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn test_err_grid_scroll_region_set_out_of_bounds() {
+        // set_scroll_region with out-of-bounds should clamp
+        let mut grid = Grid::new(5, 10);
+        grid.set_scroll_region(0, 100); // bottom > rows
+        let (top, bottom) = grid.scroll_region();
+        assert_eq!(top, 0);
+        assert_eq!(bottom, 4); // clamped to rows-1
+    }
+
+    #[test]
+    fn test_err_grid_scroll_region_set_top_out_of_bounds() {
+        // set_scroll_region with top > rows should clamp
+        let mut grid = Grid::new(5, 10);
+        grid.set_scroll_region(100, 100);
+        let (top, bottom) = grid.scroll_region();
+        assert_eq!(top, 4); // clamped to rows-1
+        assert_eq!(bottom, 4);
+    }
+
+    #[test]
+    fn test_err_grid_resize_cursor_clamp() {
+        // Resize smaller should clamp cursor position
+        let mut grid = Grid::new(24, 80);
+        grid.set_cursor(CursorPosition { row: 20, col: 70 });
+        grid.resize(10, 40);
+        assert!(grid.cursor().row < 10);
+        assert!(grid.cursor().col < 40);
+    }
+
+    #[test]
+    fn test_err_grid_resize_to_1x1() {
+        // Resize to 1x1 should not panic
+        let mut grid = Grid::new(24, 80);
+        grid.write_char('X');
+        grid.resize(1, 1);
+        assert_eq!(grid.size(), (1, 1));
+        assert_eq!(grid.get(0, 0).unwrap().ch, 'X');
+    }
+
+    #[test]
+    fn test_err_grid_newline_not_at_bottom() {
+        // newline when not at bottom should just move cursor down
+        let mut grid = Grid::new(5, 10);
+        grid.write_char('A');
+        grid.newline();
+        assert_eq!(grid.cursor().row, 1);
+        assert_eq!(grid.cursor().col, 0);
+    }
+
+    #[test]
+    fn test_err_grid_newline_at_bottom_scrolls() {
+        // newline at bottom row should scroll
+        let mut grid = Grid::new(3, 5);
+        // Fill all 3 rows
+        for ch in "ABCDE".chars() { grid.write_char(ch); } // row 0, wraps to row 1
+        for ch in "FGHIJ".chars() { grid.write_char(ch); } // row 1, wraps to row 2
+        for ch in "KLMNO".chars() { grid.write_char(ch); } // row 2, writing O triggers wrap→scroll
+        // After writing O, scroll already happened once: row0=FGHIJ, row1=KLMNO, row2=blank
+        // Now newline at bottom scrolls again
+        grid.newline();
+        assert_eq!(grid.cursor().row, 2); // still at bottom
+        // Row 0 should now be KLMNO (from second scroll)
+        assert_eq!(grid.get(0, 0).unwrap().ch, 'K');
+    }
+
+    #[test]
+    fn test_err_grid_write_char_wraps_multiple_lines() {
+        // Writing chars that wrap across multiple lines
+        let mut grid = Grid::new(3, 3);
+        for ch in "ABCDEFGHI".chars() {
+            grid.write_char(ch);
+        }
+        // After writing 9 chars in 3x3 grid, writing 'I' at (2,2) triggers
+        // cursor advance to col 3 → wrap at bottom → scroll
+        // Before scroll: row0=ABC, row1=DEF, row2=GHI
+        // After scroll: row0=DEF, row1=GHI, row2=blank
+        assert_eq!(grid.get(0, 0).unwrap().ch, 'D');
+        assert_eq!(grid.get(0, 2).unwrap().ch, 'F');
+        assert_eq!(grid.get(1, 0).unwrap().ch, 'G');
+        assert_eq!(grid.get(1, 2).unwrap().ch, 'I');
+    }
+
+    #[test]
+    fn test_err_grid_1x1_edge_case() {
+        // 1x1 grid edge case: writing a char immediately triggers wrap+scroll
+        // because cursor advances to col 1 which >= cols(1)
+        let mut grid = Grid::new(1, 1);
+        grid.write_char('X');
+        // After write_char('X'): X placed at (0,0), cursor moves to col 1,
+        // which triggers wrap→newline at bottom→scroll, clearing the row
+        assert_eq!(grid.size(), (1, 1));
+        // Writing another char should work without panic
+        grid.write_char('Y');
+        assert_eq!(grid.size(), (1, 1));
+    }
+
+    #[test]
+    fn test_err_grid_to_string_contents() {
+        // to_string_contents should produce correct output
+        let mut grid = Grid::new(2, 3);
+        grid.write_char('A');
+        grid.write_char('B');
+        let s = grid.to_string_contents();
+        assert!(s.contains("AB"));
+    }
+
+    #[test]
+    fn test_err_grid_display_trait() {
+        // Display trait should work
+        let grid = Grid::new(1, 3);
+        let s = format!("{}", grid);
+        assert!(!s.is_empty());
+    }
+
+    #[test]
+    fn test_err_cell_with_colors() {
+        // Cell::with_colors should set fg and bg
+        let cell = Cell::with_colors('X', Color::WHITE, Color::BLACK);
+        assert_eq!(cell.ch, 'X');
+        assert_eq!(cell.fg, Color::WHITE);
+        assert_eq!(cell.bg, Color::BLACK);
+    }
+
+    #[test]
+    fn test_err_cell_new_vs_default() {
+        // Cell::new should have char but default colors
+        let cell = Cell::new('Z');
+        assert_eq!(cell.ch, 'Z');
+        assert_eq!(cell.fg, Color::DEFAULT);
+        assert_eq!(cell.bg, Color::DEFAULT);
+        let default = Cell::default();
+        assert_eq!(default.ch, ' ');
+    }
+
+    #[test]
+    fn test_err_color_constants() {
+        // Color constants should have correct values
+        assert_eq!(Color::BLACK, Color { r: 0, g: 0, b: 0 });
+        assert_eq!(Color::WHITE, Color { r: 255, g: 255, b: 255 });
+        assert_eq!(Color::DEFAULT, Color { r: 0, g: 0, b: 0 });
+    }
+
+    #[test]
+    fn test_err_attr_flags_default() {
+        // AttrFlags default should be all false
+        let flags = AttrFlags::default();
+        assert!(!flags.bold);
+        assert!(!flags.underline);
+        assert!(!flags.italic);
+        assert!(!flags.reverse);
+        assert!(!flags.blink);
+        assert!(!flags.hidden);
+        assert!(!flags.strikethrough);
+    }
+
+    #[test]
+    fn test_err_dirty_region_new_and_empty() {
+        // DirtyRegion::new() should be empty
+        let dr = DirtyRegion::new();
+        assert!(dr.is_empty());
+    }
+
+    #[test]
+    fn test_err_dirty_region_mark() {
+        // DirtyRegion::mark should update bounds
+        let mut dr = DirtyRegion::new();
+        dr.mark(2, 3);
+        assert!(!dr.is_empty());
+        assert_eq!(dr.start_row, 2);
+        assert_eq!(dr.end_row, 2);
+        assert_eq!(dr.start_col, 3);
+        assert_eq!(dr.end_col, 3);
+        dr.mark(5, 1);
+        assert_eq!(dr.start_row, 2);
+        assert_eq!(dr.end_row, 5);
+        assert_eq!(dr.start_col, 1);
+        assert_eq!(dr.end_col, 3);
+    }
+
+    #[test]
+    fn test_err_grid_resize_preserves_content() {
+        // Resize larger should preserve existing content
+        let mut grid = Grid::new(2, 3);
+        grid.write_char('A');
+        grid.write_char('B');
+        grid.resize(4, 6);
+        assert_eq!(grid.get(0, 0).unwrap().ch, 'A');
+        assert_eq!(grid.get(0, 1).unwrap().ch, 'B');
+        // New cells should be default
+        assert_eq!(grid.get(3, 5).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn test_err_grid_scroll_up_zero() {
+        // scroll_up(0) should be a no-op
+        let mut grid = Grid::new(3, 5);
+        grid.write_char('A');
+        grid.scroll_up(0);
+        assert_eq!(grid.get(0, 0).unwrap().ch, 'A');
+    }
 }

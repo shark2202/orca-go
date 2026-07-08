@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 paths = { path = "../paths" }
 project = { path = "../project" }
+browser = { path = "../browser" }
+terminal = { path = "../terminal" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

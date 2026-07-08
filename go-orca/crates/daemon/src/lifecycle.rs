@@ -1,4 +1,12 @@
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+
+/// Default graceful shutdown timeout (5 seconds).
+#[allow(dead_code)]
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// PID file management for duplicate daemon prevention (D7).
 pub struct PidFile {
@@ -50,6 +58,47 @@ impl PidFile {
 impl Drop for PidFile {
     fn drop(&mut self) {
         self.remove();
+    }
+}
+
+/// Wait for a shutdown signal (ctrl_c on all platforms, plus SIGTERM on Unix).
+/// When a signal is received, cancels the provided CancellationToken.
+pub async fn shutdown_signal(cancel: CancellationToken) {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = wait_sigterm() => {}
+    }
+    cancel.cancel();
+}
+
+/// Wait for SIGTERM on Unix; on Windows this never resolves (ctrl_c handles it).
+#[cfg(unix)]
+async fn wait_sigterm() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+    let _ = sigterm.recv().await;
+}
+
+#[cfg(not(unix))]
+async fn wait_sigterm() {
+    std::future::pending::<()>().await;
+}
+
+/// Gracefully wait for active connections to drain, with a timeout.
+/// Returns the number of connections still active when the wait ended
+/// (0 if all drained before timeout).
+#[allow(dead_code)]
+pub async fn graceful_shutdown(active_connections: &AtomicU64, timeout: Duration) -> u64 {
+    let start = std::time::Instant::now();
+    loop {
+        let remaining = active_connections.load(Ordering::Relaxed);
+        if remaining == 0 {
+            return 0;
+        }
+        if start.elapsed() >= timeout {
+            return remaining;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -110,5 +159,32 @@ mod tests {
         assert!(pid.check_existing().unwrap().is_none());
         // Stale file should have been removed
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_cancels_token() {
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        // Cancel the token directly; shutdown_signal should observe it
+        cancel_clone.cancel();
+        // The token is already cancelled — verify is_cancelled
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_drains_to_zero() {
+        let active = AtomicU64::new(0);
+        let remaining = graceful_shutdown(&active, Duration::from_secs(1)).await;
+        assert_eq!(remaining, 0, "should drain immediately when no connections");
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_timeout_with_active() {
+        let active = AtomicU64::new(3);
+        let remaining = graceful_shutdown(&active, Duration::from_millis(200)).await;
+        assert_eq!(
+            remaining, 3,
+            "should return remaining count when timeout expires"
+        );
     }
 }

@@ -582,4 +582,250 @@ mod tests {
         assert_eq!(c1, c2);
         assert_ne!(c1, c3);
     }
+
+    // ─── Error-path tests ───
+
+    #[test]
+    fn err_write_cell_row_at_boundary() {
+        let mut r = TerminalRenderer::new(80, 24);
+        // row==rows should be silently ignored (OOB)
+        r.write_cell(24, 0, 'X', Color::default_fg(), Color::default_bg());
+        assert!(r.cell(24, 0).is_none());
+    }
+
+    #[test]
+    fn err_write_cell_col_at_boundary() {
+        let mut r = TerminalRenderer::new(80, 24);
+        // col==cols should be silently ignored (OOB)
+        r.write_cell(0, 80, 'X', Color::default_fg(), Color::default_bg());
+        assert!(r.cell(0, 80).is_none());
+    }
+
+    #[test]
+    fn err_write_cell_both_oob() {
+        let mut r = TerminalRenderer::new(80, 24);
+        r.write_cell(999, 999, 'X', Color::default_fg(), Color::default_bg());
+        // No panic, grid unchanged
+        assert_eq!(r.cell(0, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn err_write_str_from_oob_row() {
+        let mut r = TerminalRenderer::new(80, 24);
+        // Starting at row >= rows: nothing written
+        r.write_str(100, 0, "Hello", Color::default_fg(), Color::default_bg());
+        assert_eq!(r.cell(0, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn err_write_str_wraps_multiple_rows() {
+        let mut r = TerminalRenderer::new(5, 3);
+        // String longer than one row wraps to next rows
+        r.write_str(0, 0, "ABCDEFGHIJKL", Color::default_fg(), Color::default_bg());
+        assert_eq!(r.cell(0, 0).unwrap().ch, 'A');
+        assert_eq!(r.cell(0, 4).unwrap().ch, 'E');
+        assert_eq!(r.cell(1, 0).unwrap().ch, 'F');
+        assert_eq!(r.cell(2, 1).unwrap().ch, 'L');
+    }
+
+    #[test]
+    fn err_write_str_truncated_at_grid_bottom() {
+        let mut r = TerminalRenderer::new(5, 2);
+        // String wraps beyond rows -> truncated
+        r.write_str(0, 0, "ABCDEFGHIJKLMNO", Color::default_fg(), Color::default_bg());
+        // Row 0: ABCDE, Row 1: FGHIJ, KLMNO dropped
+        assert_eq!(r.cell(1, 4).unwrap().ch, 'J');
+        assert!(r.cell(2, 0).is_none()); // no row 2
+    }
+
+    #[test]
+    fn err_resize_to_1x1_no_panic() {
+        let mut r = TerminalRenderer::new(80, 24);
+        r.write_str(0, 0, "Content", Color::default_fg(), Color::default_bg());
+        r.resize(1, 1);
+        assert_eq!(r.cols(), 1);
+        assert_eq!(r.rows(), 1);
+        // Content at (0,0) preserved; rest lost
+        assert_eq!(r.cell(0, 0).unwrap().ch, 'C');
+    }
+
+    #[test]
+    fn err_resize_expand_preserves_content() {
+        let mut r = TerminalRenderer::new(5, 3);
+        r.write_str(0, 0, "Hi", Color::default_fg(), Color::default_bg());
+        r.resize(80, 24);
+        // Original content preserved
+        assert_eq!(r.cell(0, 0).unwrap().ch, 'H');
+        assert_eq!(r.cell(0, 1).unwrap().ch, 'i');
+        // New area is blank
+        assert_eq!(r.cell(5, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn err_move_cursor_on_1x1() {
+        let mut r = TerminalRenderer::new(1, 1);
+        r.move_cursor(100, 100);
+        // Clamped to (0, 0) on 1x1 grid
+        assert_eq!(r.cursor().row, 0);
+        assert_eq!(r.cursor().col, 0);
+    }
+
+    #[test]
+    fn err_write_at_cursor_last_row_no_row_advance() {
+        let mut r = TerminalRenderer::new(3, 2);
+        r.move_cursor(1, 2); // last row, last col
+        r.write_at_cursor('Z', Color::default_fg(), Color::default_bg());
+        // After writing at last col of last row, cursor stays (no next row)
+        assert_eq!(r.cursor().row, 1);
+        assert_eq!(r.cursor().col, 0); // wraps col to 0, but row stays
+    }
+
+    #[test]
+    fn err_clear_row_oob_silent() {
+        let mut r = TerminalRenderer::new(80, 24);
+        r.write_str(0, 0, "Hello", Color::default_fg(), Color::default_bg());
+        // Clear row beyond grid bounds -> silently ignored
+        r.clear_row(999);
+        // Row 0 still intact
+        assert_eq!(r.cell(0, 0).unwrap().ch, 'H');
+    }
+
+    #[test]
+    fn err_scroll_up_on_1_row() {
+        let mut r = TerminalRenderer::new(80, 1);
+        r.write_str(0, 0, "OnlyRow", Color::default_fg(), Color::default_bg());
+        r.scroll_up();
+        // Scroll on single row: top row pushed to scrollback, grid row becomes blank
+        assert_eq!(r.scrollback_len(), 1);
+        assert_eq!(r.cell(0, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn err_drain_dirty_twice_empty() {
+        let mut r = TerminalRenderer::new(80, 24);
+        let _first = r.drain_dirty();
+        let second = r.drain_dirty();
+        // Second drain returns empty set
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn err_selection_same_start_end() {
+        let mut r = TerminalRenderer::new(80, 24);
+        r.write_str(0, 0, "Hello", Color::default_fg(), Color::default_bg());
+        r.set_selection((0, 0), (0, 0));
+        let sel = r.selection().unwrap();
+        assert_eq!(sel.start, (0, 0));
+        assert_eq!(sel.end, (0, 0));
+        // selected_text for single cell
+        let text = r.selected_text().unwrap();
+        assert_eq!(text, "H");
+    }
+
+    #[test]
+    fn err_selected_text_oob_cells_skipped() {
+        let mut r = TerminalRenderer::new(5, 2);
+        r.write_str(0, 0, "Hi", Color::default_fg(), Color::default_bg());
+        // Selection referencing columns beyond grid width
+        r.set_selection((0, 0), (0, 99));
+        let text = r.selected_text().unwrap();
+        // Cells beyond col 4 don't exist, but 0..4 are readable
+        assert!(text.contains("Hi"));
+    }
+
+    #[test]
+    fn err_write_str_empty_string() {
+        let mut r = TerminalRenderer::new(80, 24);
+        r.write_str(0, 0, "", Color::default_fg(), Color::default_bg());
+        // No characters written; grid stays default
+        assert_eq!(r.cell(0, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn err_scroll_down_with_empty_scrollback() {
+        let mut r = TerminalRenderer::new(80, 24);
+        // No scrollback exists; scroll_down should insert a blank row at top
+        r.scroll_down();
+        // Top row should be blank (no content from scrollback)
+        assert_eq!(r.cell(0, 0).unwrap().ch, ' ');
+        assert_eq!(r.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn err_selected_text_without_selection() {
+        let r = TerminalRenderer::new(80, 24);
+        // No selection set: selected_text should return None
+        assert!(r.selected_text().is_none());
+    }
+
+    #[test]
+    fn err_clear_selection_when_none() {
+        let mut r = TerminalRenderer::new(80, 24);
+        // No selection set; clear_selection should be a no-op
+        r.clear_selection();
+        assert!(r.selection().is_none());
+    }
+
+    #[test]
+    fn err_write_str_starting_at_oob_col() {
+        let mut r = TerminalRenderer::new(5, 3);
+        // Starting at col >= cols: nothing written (wraps to next row? or ignored)
+        r.write_str(0, 5, "Hello", Color::default_fg(), Color::default_bg());
+        // Row 0 col 0 should still be blank (string starts beyond grid width)
+        assert_eq!(r.cell(0, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn err_scroll_up_multiple_then_scroll_down() {
+        let mut r = TerminalRenderer::new(5, 3);
+        r.write_str(0, 0, "AAAAA", Color::default_fg(), Color::default_bg());
+        r.write_str(1, 0, "BBBBB", Color::default_fg(), Color::default_bg());
+        r.write_str(2, 0, "CCCCC", Color::default_fg(), Color::default_bg());
+        // Scroll up 2 times
+        r.scroll_up();
+        r.scroll_up();
+        assert_eq!(r.scrollback_len(), 2);
+        // Scroll down once: restores BBBBB to top
+        r.scroll_down();
+        assert_eq!(r.cell(0, 0).unwrap().ch, 'B');
+        assert_eq!(r.scrollback_len(), 1);
+    }
+
+    #[test]
+    fn err_resize_shrink_then_expand() {
+        let mut r = TerminalRenderer::new(80, 24);
+        r.write_str(0, 0, "Hello", Color::default_fg(), Color::default_bg());
+        // Shrink to 5x1: most content lost
+        r.resize(5, 1);
+        assert_eq!(r.cell(0, 0).unwrap().ch, 'H');
+        // Expand back to 80x24: lost content not restored
+        r.resize(80, 24);
+        assert_eq!(r.cell(0, 0).unwrap().ch, 'H');
+        // Row 1 should be blank (was lost during shrink)
+        assert_eq!(r.cell(1, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn err_clear_screen_then_write() {
+        let mut r = TerminalRenderer::new(80, 24);
+        r.write_str(0, 0, "Content", Color::default_fg(), Color::default_bg());
+        r.clear_screen();
+        // All cells should be blank after clear
+        assert_eq!(r.cell(0, 0).unwrap().ch, ' ');
+        // Write after clear should work normally
+        r.write_str(0, 0, "NewContent", Color::default_fg(), Color::default_bg());
+        assert_eq!(r.cell(0, 0).unwrap().ch, 'N');
+    }
+
+    #[test]
+    fn err_selection_reversed_coords() {
+        let mut r = TerminalRenderer::new(80, 24);
+        r.write_str(0, 0, "Hello", Color::default_fg(), Color::default_bg());
+        // Set selection with end < start; should normalize
+        r.set_selection((0, 4), (0, 0));
+        let sel = r.selection().unwrap();
+        // Should be normalized: start <= end
+        assert_eq!(sel.start, (0, 0));
+        assert_eq!(sel.end, (0, 4));
+    }
 }

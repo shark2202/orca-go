@@ -1,9 +1,12 @@
 mod cli;
+mod browser_handler;
+mod gui_handler;
 mod handler;
 mod lifecycle;
 mod project_handler;
 mod rpc;
 mod status_handler;
+mod terminal_handler;
 
 use std::sync::Arc;
 
@@ -16,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::{Cli, Commands, ProjectCmd};
 
+#[allow(dead_code)]
 const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[tokio::main]
@@ -105,7 +109,7 @@ async fn run_daemon(fork: bool) {
         eprintln!("warning: failed to load projects: {e} (starting with empty)");
     }
 
-    let state = Arc::new(DaemonState::new(projects));
+    let state = Arc::new(DaemonState::with_home(projects, orca_home.root().to_path_buf()));
 
     let mut registry = HandlerRegistry::new();
     registry.register_exact(
@@ -118,15 +122,15 @@ async fn run_daemon(fork: bool) {
     );
     registry.register_prefix(
         "terminal.",
-        Arc::new(PlaceholderHandler {
-            group: "C2 terminal-native".into(),
-        }),
+        Arc::new(terminal_handler::TerminalHandler::new(state.clone())),
     );
     registry.register_prefix(
         "browser.",
-        Arc::new(PlaceholderHandler {
-            group: "C3 browser-chromiumoxide".into(),
-        }),
+        Arc::new(browser_handler::BrowserHandler::new(state.clone())),
+    );
+    registry.register_prefix(
+        "gui.",
+        Arc::new(gui_handler::GuiHandler::new()),
     );
     registry.register_prefix(
         "desktop.",
@@ -143,26 +147,9 @@ async fn run_daemon(fork: bool) {
 
     let registry = Arc::new(registry);
     let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
 
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            let mut sigterm = signal(SignalKind::terminate()).unwrap();
-            let mut sigint = signal(SignalKind::interrupt()).unwrap();
-            tokio::select! {
-                _ = sigterm.recv() => {}
-                _ = sigint.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-        cancel_clone.cancel();
-    });
+    // Spawn shutdown signal listener using lifecycle module
+    tokio::spawn(lifecycle::shutdown_signal(cancel.clone()));
 
     #[cfg(unix)]
     {
@@ -207,6 +194,14 @@ async fn run_daemon(fork: bool) {
                     }
                 }
             }
+        }
+
+        let remaining = lifecycle::graceful_shutdown(
+            &state.active_connections,
+            lifecycle::SHUTDOWN_TIMEOUT,
+        ).await;
+        if remaining > 0 {
+            eprintln!("forced shutdown: {remaining} connections still active");
         }
 
         let _ = std::fs::remove_file(&socket_path);
@@ -264,6 +259,14 @@ async fn run_daemon(fork: bool) {
                     }
                 }
             }
+        }
+
+        let remaining = lifecycle::graceful_shutdown(
+            &state.active_connections,
+            lifecycle::SHUTDOWN_TIMEOUT,
+        ).await;
+        if remaining > 0 {
+            eprintln!("forced shutdown: {remaining} connections still active");
         }
     }
 
