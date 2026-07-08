@@ -98,3 +98,66 @@ impl Handler for ProjectHandler {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handler::Handler;
+    use std::sync::Arc;
+
+    fn make_state() -> Arc<DaemonState> {
+        let dir = std::env::temp_dir().join("test_project_handler");
+        let pm = project::ProjectManager::new(dir);
+        Arc::new(DaemonState::new(pm))
+    }
+
+    #[test]
+    fn project_handler_new() {
+        let state = make_state();
+        let _handler = ProjectHandler::new(state);
+    }
+
+    #[tokio::test]
+    async fn project_handler_create_success() {
+        let state = make_state();
+        let handler = ProjectHandler::new(state.clone());
+        let params = serde_json::json!({
+            "name": "testproj",
+            "cwd": "/tmp/testproj",
+            "headless": false
+        });
+        let result = handler.handle("project.create", params).await;
+        assert!(result.is_ok(), "project.create should succeed: {:?}", result);
+        let val = result.unwrap();
+        assert_eq!(val["name"], "testproj");
+    }
+
+    #[tokio::test]
+    async fn project_handler_list_empty() {
+        let state = make_state();
+        let handler = ProjectHandler::new(state.clone());
+        let result = handler.handle("project.list", Value::Null).await;
+        assert!(result.is_ok(), "project.list should succeed");
+        let val = result.unwrap();
+        assert!(val.is_array(), "project.list should return array");
+    }
+
+    #[tokio::test]
+    async fn project_handler_create_missing_params() {
+        let state = make_state();
+        let handler = ProjectHandler::new(state.clone());
+        let result = handler.handle("project.create", Value::Null).await;
+        assert!(result.is_err(), "missing params should error");
+        let err = result.unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::InvalidParams);
+    }
+
+    #[tokio::test]
+    async fn project_handler_unknown_method() {
+        let state = make_state();
+        let handler = ProjectHandler::new(state.clone());
+        let result = handler.handle("project.nonexistent", Value::Null).await;
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().code, RpcErrorCode::MethodNotFound);
+    }
+}

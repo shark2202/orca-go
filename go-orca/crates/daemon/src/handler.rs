@@ -312,4 +312,39 @@ mod tests {
         // uptime should be >= 0 immediately after creation
         assert!(state.uptime_secs() < 5, "uptime should be near zero right after creation");
     }
+
+    // --- DaemonState::active_connections ---
+
+    #[test]
+    fn daemon_state_active_connections_default_zero() {
+        let pm = project::ProjectManager::new(
+            std::env::temp_dir().join("test_daemon_active_conn"),
+        );
+        let state = DaemonState::new(pm);
+        assert_eq!(
+            state.active_connections.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "active_connections should start at 0"
+        );
+    }
+
+    #[test]
+    fn daemon_state_active_connections_increment() {
+        let pm = project::ProjectManager::new(
+            std::env::temp_dir().join("test_daemon_active_conn_inc"),
+        );
+        let state = DaemonState::new(pm);
+        state.active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            state.active_connections.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "active_connections should be 1 after increment"
+        );
+        state.active_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            state.active_connections.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "active_connections should be 0 after decrement"
+        );
+    }
 }

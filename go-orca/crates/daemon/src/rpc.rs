@@ -510,4 +510,57 @@ mod tests {
             assert_eq!(*v, parsed, "roundtrip failed for {:?}", v);
         }
     }
+
+    #[test]
+    fn rpc_error_code_invalid_params_serde() {
+        let json = serde_json::to_string(&RpcErrorCode::InvalidParams).unwrap();
+        let parsed: RpcErrorCode = serde_json::from_str(&json).unwrap();
+        assert_eq!(RpcErrorCode::InvalidParams, parsed);
+    }
+
+    #[test]
+    fn rpc_error_code_project_variants_serde() {
+        let variants = vec![
+            RpcErrorCode::ProjectNotFound,
+            RpcErrorCode::ProjectExists,
+        ];
+        for v in &variants {
+            let json = serde_json::to_string(v).unwrap();
+            let parsed: RpcErrorCode = serde_json::from_str(&json).unwrap();
+            assert_eq!(*v, parsed, "roundtrip failed for {:?}", v);
+        }
+    }
+
+    #[test]
+    fn rpc_error_helper_methods() {
+        let e1 = RpcError::parse_error("test parse error");
+        assert_eq!(e1.code, RpcErrorCode::ParseError);
+        assert!(!e1.message.is_empty());
+
+        let e2 = RpcError::method_not_found("test.method");
+        assert_eq!(e2.code, RpcErrorCode::MethodNotFound);
+        assert!(e2.message.contains("test.method"));
+
+        let e3 = RpcError::internal("boom");
+        assert_eq!(e3.code, RpcErrorCode::InternalError);
+        assert!(e3.message.contains("boom"));
+    }
+
+    #[test]
+    fn rpc_request_id_variants() {
+        // Test with numeric id
+        let json = r#"{"jsonrpc":"2.0","method":"foo","id":42}"#;
+        let req: RpcRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.method, "foo");
+
+        // Test with string id
+        let json = r#"{"jsonrpc":"2.0","method":"bar","id":"abc"}"#;
+        let req: RpcRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.method, "bar");
+
+        // Test with null id (notification)
+        let json = r#"{"jsonrpc":"2.0","method":"baz","id":null}"#;
+        let req: RpcRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.method, "baz");
+    }
 }
