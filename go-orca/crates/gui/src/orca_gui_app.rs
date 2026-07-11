@@ -16,7 +16,7 @@ struct AppState { tabs: Vec<TermTab>, notebook: Notebook, tree: TreeCtrl, frame:
 
 // Custom menu IDs
 const ID_NEW_PROJECT: i32 = 10100;
-#[allow(dead_code)] const ID_DELETE_PROJECT: i32 = 10101;
+const ID_DELETE_PROJECT: i32 = 10101;
 const ID_REFRESH_TREE: i32 = 10102;
 const ID_NEW_TERMINAL: i32 = 10103;
 const ID_CLOSE_TAB: i32 = 10104;
@@ -56,19 +56,24 @@ pub fn run_gui(rows: u16, cols: u16, _s: Option<String>, _c: Option<String>) -> 
         h_sizer.add(&notebook, 1, SizerFlag::Expand | SizerFlag::All, 0);
         main_panel.set_sizer(h_sizer, false);
 
-        // ── Menu bar (before data creation so frame is not yet moved) ──
+        // ── Menu bar ──
         let file_menu = Menu::builder()
             .with_title("File")
-            .append_item(ID_NEW_PROJECT, "New Project\tCtrl+N", "Create a new project")
+            .append_item(ID_NEW_PROJECT, "New Project...\tCtrl+N", "Create a new project")
             .append_separator()
             .append_item(ID_EXIT, "Exit\tAlt+F4", "Exit go-orca")
+            .build();
+
+        let edit_menu = Menu::builder()
+            .with_title("Edit")
+            .append_item(ID_DELETE_PROJECT, "Delete Project...\tDel", "Delete the selected project")
+            .append_item(ID_REFRESH_TREE, "Refresh Tree\tF5", "Refresh the project tree")
             .build();
 
         let term_menu = Menu::builder()
             .with_title("Terminal")
             .append_item(ID_NEW_TERMINAL, "New Tab\tCtrl+T", "Open a new terminal tab")
             .append_item(ID_CLOSE_TAB, "Close Tab\tCtrl+W", "Close the active tab")
-            .append_item(ID_REFRESH_TREE, "Refresh Tree\tF5", "Refresh the project tree")
             .build();
 
         let help_menu = Menu::builder()
@@ -78,6 +83,7 @@ pub fn run_gui(rows: u16, cols: u16, _s: Option<String>, _c: Option<String>) -> 
 
         let menubar = MenuBar::builder()
             .append(file_menu, "File")
+            .append(edit_menu, "Edit")
             .append(term_menu, "Terminal")
             .append(help_menu, "Help")
             .build();
@@ -123,6 +129,19 @@ pub fn run_gui(rows: u16, cols: u16, _s: Option<String>, _c: Option<String>) -> 
                             if sel >= 0 && (sel as usize) < dd.tabs.len() {
                                 dd.notebook.remove_page(sel as usize);
                                 dd.tabs.remove(sel as usize);
+                            }
+                        }
+                    }
+                    ID_DELETE_PROJECT => {
+                        let dd = d.lock().unwrap();
+                        if let Some(sel) = dd.tree.get_selection() {
+                            if let Some(name) = dd.tree.get_item_text(&sel) {
+                                if let Ok(home) = paths::OrcaHome::resolve() {
+                                    let mut pm = project::ProjectManager::new(home.projects_file());
+                                    let _ = pm.load();
+                                    let _ = pm.delete(&name);
+                                }
+                                repopulate_tree(&dd.tree);
                             }
                         }
                     }
