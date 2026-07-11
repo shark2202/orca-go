@@ -1,0 +1,17 @@
+{
+  "change": "rdp-desktop-poc",
+  "phase": "design",
+  "mode": "compact",
+  "canonical_spec": "openspec",
+  "generated_by": "comet-handoff.sh",
+  "context_hash": "9aaef4552b6f004cd1d328a69bb6f905d1505348dd27cc00c89d4f1e653904bb",
+  "files": [
+    { "path": "openspec/changes/rdp-desktop-poc/proposal.md", "sha256": "8254e1bf541a3bf18065c82cef9456dec60659d9b00378991b45301ca437015d" },
+    { "path": "openspec/changes/rdp-desktop-poc/design.md", "sha256": "557132cb4b7d1f74ac6b2b09573b12e8c8876f561b677b7e15f66b73f6b86529" },
+    { "path": "openspec/changes/rdp-desktop-poc/tasks.md", "sha256": "80433ce5ae49d0424c21af0ae51a7f3f37ba416d9bc0d66dad4c4b716e2f0d37" },
+    { "path": "openspec/changes/rdp-desktop-poc/specs/desktop-ipc/spec.md", "sha256": "e98bef911627e1fd5f875b08fe00a5aabc1b8e567484a451d9e37fed798c7b89" },
+    { "path": "openspec/changes/rdp-desktop-poc/specs/desktop-tab/spec.md", "sha256": "ed658c967c67307e4cb310e8dd91a19bdfca3b42b023236a95e01bdb915f619d" },
+    { "path": "openspec/changes/rdp-desktop-poc/specs/rdp-session/spec.md", "sha256": "f9489672c738bbc72524f18b232f89712d3e9cdebf6d24ae58ed6c47d445c62f" },
+    { "path": "openspec/changes/rdp-desktop-poc/specs/uia-engine/spec.md", "sha256": "cb1c486858d3d33b531682dee5c040109d2fc2527da482860e206a0ec37bb271" }
+  ]
+}
