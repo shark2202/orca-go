@@ -7,6 +7,7 @@ mod project_handler;
 mod rpc;
 mod status_handler;
 mod terminal_handler;
+mod tui;
 
 use std::sync::Arc;
 
@@ -39,9 +40,23 @@ async fn main() {
         Commands::Terminal(cmd) => {
             run_terminal_cli(cmd).await;
         }
+        Commands::Tui { rows, cols, shell, cwd } => {
+            tui::run_tui(rows, cols, shell, cwd)
+                .unwrap_or_else(|e| {
+                    eprintln!("tui error: {e}");
+                    std::process::exit(1);
+                });
+        }
         Commands::Browser(_) | Commands::Desktop(_) | Commands::Computer(_) => {
             eprintln!("not implemented yet — planned for future change");
             std::process::exit(1);
+        }
+        Commands::Gui { rows, cols, shell, cwd } => {
+            gui::run_gui(rows, cols, shell, cwd)
+                .unwrap_or_else(|e| {
+                    eprintln!("gui error: {e}");
+                    std::process::exit(1);
+                });
         }
     }
 }
@@ -215,17 +230,10 @@ async fn run_daemon(fork: bool) {
         use tokio::net::windows::named_pipe::ServerOptions;
         let pipe_name = orca_home.socket_path();
 
-        // Create the first pipe instance
-        let _first_server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&pipe_name)
-            .expect("failed to create named pipe");
-
         eprintln!("go-orca daemon listening on {pipe_name}");
 
         loop {
             let server = match ServerOptions::new()
-                .first_pipe_instance(false)
                 .create(&pipe_name)
             {
                 Ok(s) => s,

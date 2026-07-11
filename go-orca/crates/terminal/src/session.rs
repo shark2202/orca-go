@@ -52,6 +52,19 @@ impl TerminalSession {
         Ok(n)
     }
 
+    /// Process raw bytes through the VTE parser (without reading from PTY).
+    /// Use this when a separate thread owns the PTY reader and sends bytes via channel.
+    pub fn process_bytes(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            self.vte.process(data);
+        }
+    }
+
+    /// Take the PTY reader out, allowing a separate thread to read without the session lock.
+    pub fn take_reader(&mut self) -> Option<Box<dyn std::io::Read + Send>> {
+        self.pty.take_reader()
+    }
+
     /// Write input to the PTY.
     pub fn write_input(&mut self, data: &[u8]) -> Result<(), SessionError> {
         self.pty.write(data)?;

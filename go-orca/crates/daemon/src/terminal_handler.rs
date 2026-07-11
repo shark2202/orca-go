@@ -28,6 +28,7 @@ impl Handler for TerminalHandler {
             "terminal.write" => self.write(params),
             "terminal.read" => self.read(params),
             "terminal.resize" => self.resize(params),
+            "terminal.dump" => self.dump(params),
             "terminal.kill" => self.kill(params),
             "terminal.alive" => self.alive(params),
             "terminal.list" => self.list(),
@@ -109,7 +110,7 @@ impl TerminalHandler {
         Ok(serde_json::json!({ "status": "ok" }))
     }
 
-    /// terminal.read — read and process output from the PTY.
+    /// terminal.read — read and process output from the PTY, return content.
     /// Params: { "session_id": string }
     fn read(&self, params: Value) -> Result<Value, RpcError> {
         let session_id = params
@@ -129,8 +130,32 @@ impl TerminalHandler {
         let n = session
             .process_output()
             .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+        let content = session.grid().to_string_contents();
 
-        Ok(serde_json::json!({ "bytes_read": n }))
+        Ok(serde_json::json!({ "bytes_read": n, "content": content }))
+    }
+
+    /// terminal.dump — return current grid content without reading new output.
+    /// Params: { "session_id": string }
+    fn dump(&self, params: Value) -> Result<Value, RpcError> {
+        let session_id = params
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RpcError::new(RpcErrorCode::InvalidParams, "missing 'session_id'"))?;
+
+        let terminals = self.state.terminal_sessions.lock().unwrap();
+        let session_mutex = terminals
+            .get(session_id)
+            .ok_or_else(|| RpcError::new(
+                RpcErrorCode::InvalidParams,
+                format!("session not found: {session_id}"),
+            ))?;
+
+        let session = session_mutex.lock().unwrap();
+        let content = session.grid().to_string_contents();
+        let (rows, cols) = session.grid().size();
+
+        Ok(serde_json::json!({ "content": content, "rows": rows, "cols": cols }))
     }
 
     /// terminal.resize — resize the PTY and grid.

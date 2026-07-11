@@ -1,129 +1,168 @@
 #!/usr/bin/env pwsh
 # go-orca Release Build + Zip Portable Package Script
-# Usage: pwsh build-release.ps1 [version]
-#   version: optional, defaults to Cargo.toml workspace.package.version
+# Usage: pwsh build-release.ps1 [-Version <ver>] [-SkipBuild] [-SkipTests] [-Platform win|linux|macos]
+#
+# Produces: dist/go-orca-{version}-{platform}-x64.zip
 
 param(
-    [string]$Version = ""
+    [string]$Version = "",
+    [switch]$SkipBuild = $false,
+    [switch]$SkipTests = $false,
+    [string]$Platform = "win"
 )
 
 $ErrorActionPreference = "Stop"
-$ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ProjectRoot = $PSScriptRoot
+$TargetDir = "$ProjectRoot\target\release"
 
-# ── 1. Read version from Cargo.toml if not specified ──
+# Resolve cargo
+$CargoExe = (Get-Command cargo -ErrorAction SilentlyContinue)?.Source
+if (-not $CargoExe) {
+    $ch = "$env:USERPROFILE\.cargo\bin\cargo.exe"
+    if (Test-Path $ch) { $CargoExe = $ch }
+    else { Write-Error "cargo not found"; exit 1 }
+}
+
+# ── Version ──
 if (-not $Version) {
-    $cargoToml = Get-Content "$ProjectRoot\Cargo.toml" -Raw
-    $match = [regex]::Match($cargoToml, 'version\s*=\s*"([^"]+)"')
-    if ($match.Success) {
-        $Version = $match.Groups[1].Value
-    } else {
-        Write-Error "Cannot find version in Cargo.toml"
-        exit 1
-    }
+    $ct = Get-Content "$ProjectRoot\Cargo.toml" -Raw
+    if ($ct -match 'version\s*=\s*"([^"]+)"') { $Version = $Matches[1] }
+    else { Write-Error "Cannot find version in Cargo.toml"; exit 1 }
 }
-Write-Host "==> Building go-orca v$Version (release)" -ForegroundColor Cyan
-
-# ── 2. Cargo release build ──
-Write-Host "==> Running cargo build --release ..." -ForegroundColor Yellow
-Push-Location $ProjectRoot
-cargo build --release 2>&1
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "cargo build --release failed (exit $LASTEXITCODE)"
-    Pop-Location
-    exit 1
-}
-Pop-Location
-
-$exePath = "$ProjectRoot\target\release\go-orca.exe"
-if (-not (Test-Path $exePath)) {
-    Write-Error "Release binary not found: $exePath"
-    exit 1
-}
-$exeSize = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
-Write-Host "==> go-orca.exe: $exeSize MB" -ForegroundColor Green
-
-# ── 3. Prepare dist directory ──
+$pkgName = "go-orca-$Version-$($Platform)-x64"
 $distDir = "$ProjectRoot\dist"
-$pkgDir = "$distDir\go-orca-$Version"
+$pkgDir = "$distDir\$pkgName"
 
-if (Test-Path $distDir) {
-    Remove-Item -Recurse -Force $distDir
-}
+Write-Host "== go-orca Release Build v$Version ($Platform) ==" -ForegroundColor Cyan
+
+# ── Clean ──
+if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
 
-# ── 4. Copy binary ──
-Copy-Item $exePath $pkgDir
-Write-Host "==> Copied go-orca.exe" -ForegroundColor Green
+# ── Build ──
+if (-not $SkipBuild) {
+    Write-Host "== Building release ..." -ForegroundColor Yellow
+    Push-Location $ProjectRoot
+    & $CargoExe build --release
+    if ($LASTEXITCODE -ne 0) { Write-Error "build failed"; Pop-Location; exit 1 }
+    Pop-Location
+    Write-Host "   OK" -ForegroundColor Green
+}
 
-# ── 5. Copy docs ──
+# ── Tests ──
+if (-not $SkipTests) {
+    Write-Host "== Running tests ..." -ForegroundColor Yellow
+    Push-Location $ProjectRoot
+    & $CargoExe test -p terminal -p daemon -p gui -p project 2>&1 | Select-Object -Last 3
+    if ($LASTEXITCODE -ne 0) { Write-Error "tests failed"; Pop-Location; exit 1 }
+    Pop-Location
+    Write-Host "   OK" -ForegroundColor Green
+}
+
+# ── Copy binary ──
+$exeName = if ($Platform -eq "win") { "go-orca.exe" } else { "go-orca" }
+$exePath = "$TargetDir\$exeName"
+if (-not (Test-Path $exePath)) { Write-Error "Binary not found: $exePath"; exit 1 }
+
+$exeSize = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
+$exeHash = (Get-FileHash $exePath -Algorithm SHA256).Hash
+Copy-Item $exePath $pkgDir
+Write-Host "== Binary: $exeName ($exeSize MB)" -ForegroundColor Green
+Write-Host "   SHA256: $exeHash" -ForegroundColor Gray
+
+# ── Copy docs ──
+Write-Host "== Copying docs ..." -ForegroundColor Yellow
+@("PRD.md", "README.md", "AGENTS.md", "CLAUDE.md") | ForEach-Object {
+    $src = "$ProjectRoot\$_"
+    if (Test-Path $src) { Copy-Item $src $pkgDir; Write-Host "   + $_" -ForegroundColor Gray }
+}
 $docsSrc = "$ProjectRoot\docs"
 if (Test-Path $docsSrc) {
     $docsDst = "$pkgDir\docs"
     New-Item -ItemType Directory -Force -Path $docsDst | Out-Null
-    Copy-Item "$docsSrc\*.md" $docsDst
-    
-    # Copy superpowers subdirectory if exists
-    $spSrc = "$docsSrc\superpowers"
-    if (Test-Path $spSrc) {
-        $spDst = "$docsDst\superpowers"
-        New-Item -ItemType Directory -Force -Path "$spDst\plans" -ErrorAction SilentlyContinue | Out-Null
-        New-Item -ItemType Directory -Force -Path "$spDst\specs" -ErrorAction SilentlyContinue | Out-Null
-        if (Test-Path "$spSrc\plans") { Copy-Item "$spSrc\plans\*.md" "$spDst\plans" -ErrorAction SilentlyContinue }
-        if (Test-Path "$spSrc\specs") { Copy-Item "$spSrc\specs\*.md" "$spDst\specs" -ErrorAction SilentlyContinue }
+    Get-ChildItem $docsSrc -Recurse -File -Filter "*.md" | ForEach-Object {
+        $rel = $_.FullName.Substring($docsSrc.Length + 1)
+        $dst = "$docsDst\$rel"
+        New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+        Copy-Item $_.FullName $dst
     }
-    Write-Host "==> Copied docs/" -ForegroundColor Green
-} else {
-    Write-Host "==> No docs/ directory found, skipping" -ForegroundColor Yellow
+    $docCount = (Get-ChildItem $docsDst -Recurse -File).Count
+    Write-Host "   + docs/ ($docCount files)" -ForegroundColor Gray
 }
 
-# ── 6. Generate README.txt ──
-$gitHash = (git -C $ProjectRoot rev-parse --short HEAD 2>&1).Trim()
-$buildTime = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+# ── VERSION.txt ──
+$gitHash = try { (git -C $ProjectRoot rev-parse --short HEAD 2>&1).Trim() } catch { "unknown" }
+$gitBranch = try { (git -C $ProjectRoot rev-parse --abbrev-ref HEAD 2>&1).Trim() } catch { "unknown" }
+$buildTime = Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
+$rustVer = try { (& $CargoExe --version 2>&1).Trim() } catch { "unknown" }
 
+@"
+go-orca $Version
+Build: $buildTime
+Platform: $Platform (x86_64)
+Git: $gitBranch @ $gitHash
+Rust: $rustVer
+"@ | Set-Content "$pkgDir\VERSION.txt" -Encoding UTF8
+
+# ── README.txt ──
 $readme = @"
-go-orca v$Version — Portable Distribution
-==========================================
-
-CONTENTS
-  go-orca.exe    — Release-optimized binary (x86_64-windows)
-  docs/          — Product documentation
-    01-build-guide.md       — Build instructions
-    02-packaging-guide.md   — Packaging guide
-    03-install-guide.md     — Installation guide
-    04-usage-guide.md       — Usage manual
-    05-configuration-guide.md — Configuration reference
-    06-operations-guide.md  — Operations/runbook
+go-orca v$Version — Portable Distribution ($Platform)
+=====================================================
 
 QUICK START
-  1. Extract this zip to any directory
-  2. Run: go-orca.exe
-  3. See docs/04-usage-guide.md for detailed usage
+  go-orca.exe tui        Interactive terminal
+  go-orca.exe gui        Graphical terminal workbench
+  go-orca.exe serve      Start daemon
+  go-orca.exe terminal   Terminal session management
+  go-orca.exe project    Manage projects
 
-REQUIREMENTS
-  - Windows 10+ (x86_64)
-  - CEF runtime (for browser mode)
-  - No installer needed — this is a portable package
+ARCHITECTURE
+  daemon (tokio)         RPC server, manages PTY + projects
+  CLI (clap)            All subcommands via Unix socket / named pipe
+  GUI (wxdragon)        wxWidgets native window + terminal tabs
+  Terminal (portable-pty) Real PTY + ANSI grid + ratatui TUI
 
-VERSION: $Version
-BUILD:   $buildTime
-COMMIT:  $gitHash
+VERSION:  $Version
+BUILD:    $buildTime
+PLATFORM: $Platform (x86_64)
+COMMIT:   $gitHash
+RUST:     $rustVer
 "@
 Set-Content "$pkgDir\README.txt" $readme -Encoding UTF8
-Write-Host "==> Generated README.txt" -ForegroundColor Green
 
-# ── 7. Create zip ──
-$zipPath = "$distDir\go-orca-$Version-win-x64.zip"
-Compress-Archive -Path $pkgDir -DestinationPath $zipPath -Force
-$zipSize = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
-Write-Host "==> Created zip: $zipPath ($zipSize MB)" -ForegroundColor Green
+# ── Zip ──
+Write-Host "== Creating archive ..." -ForegroundColor Yellow
+$archivePath = "$distDir\$pkgName.zip"
+if ($Platform -eq "win") {
+    Compress-Archive -Path "$pkgDir\*" -DestinationPath $archivePath -Force
+} else {
+    tar -czf $archivePath -C $distDir $pkgName 2>&1 | Out-Null
+}
+$archiveSize = [math]::Round((Get-Item $archivePath).Length / 1MB, 2)
+$fileCount = (Get-ChildItem $pkgDir -Recurse -File).Count
 
-# ── 8. Summary ──
+# ── Summary ──
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  go-orca v$Version Release Build Complete" -ForegroundColor Cyan
+Write-Host "  RELEASE BUILD COMPLETE" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  Binary: go-orca.exe ($exeSize MB)" 
-Write-Host "  Package: go-orca-$Version-win-x64.zip ($zipSize MB)"
-Write-Host "  Location: $distDir"
-Write-Host "  Commit: $gitHash"
+Write-Host "  Version:  $Version"
+Write-Host "  Binary:   $exeName ($exeSize MB)"
+Write-Host "  Package:  $archivePath ($archiveSize MB)"
+Write-Host "  Files:    $fileCount"
+Write-Host "  SHA256:   $exeHash"
 Write-Host "========================================" -ForegroundColor Cyan
+
+# ── Metadata ──
+@{
+    version = $Version
+    platform = $Platform
+    binarySizeMB = $exeSize
+    archiveSizeMB = $archiveSize
+    sha256 = $exeHash
+    commit = $gitHash
+    branch = $gitBranch
+    buildTime = $buildTime
+    fileCount = $fileCount
+} | ConvertTo-Json | Set-Content "$distDir\build-metadata.json" -Encoding UTF8
+Write-Host "  Metadata: dist/build-metadata.json" -ForegroundColor Green

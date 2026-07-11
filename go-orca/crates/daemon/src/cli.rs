@@ -36,9 +36,39 @@ pub enum Commands {
     /// Desktop commands (C5 placeholder)
     #[command(subcommand)]
     Desktop(DesktopCmd),
+    /// Launch interactive TUI terminal
+    Tui {
+        /// Terminal rows
+        #[arg(long, default_value_t = 24)]
+        rows: u16,
+        /// Terminal columns
+        #[arg(long, default_value_t = 80)]
+        cols: u16,
+        /// Shell to use (default: system shell)
+        #[arg(long)]
+        shell: Option<String>,
+        /// Working directory
+        #[arg(long)]
+        cwd: Option<String>,
+    },
     /// Computer-use commands (C5 placeholder)
     #[command(subcommand)]
     Computer(ComputerCmd),
+    /// Launch the graphical GUI terminal workbench
+    Gui {
+        /// Terminal rows
+        #[arg(long, default_value_t = 24)]
+        rows: u16,
+        /// Terminal columns
+        #[arg(long, default_value_t = 80)]
+        cols: u16,
+        /// Shell to use (default: system shell)
+        #[arg(long)]
+        shell: Option<String>,
+        /// Working directory
+        #[arg(long)]
+        cwd: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]

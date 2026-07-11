@@ -146,6 +146,12 @@ impl PtySession {
     ///
     /// Returns the number of bytes read. If no reader is available,
     /// returns an error.
+    /// Take the PTY reader out, leaving `None` in its place.
+    /// This allows reading from the PTY without holding the session lock.
+    pub fn take_reader(&mut self) -> Option<Box<dyn Read + Send>> {
+        self.reader.take()
+    }
+
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, PtyError> {
         match &mut self.reader {
             Some(reader) => {
